@@ -427,8 +427,8 @@ class Portable(unittest.TestCase):
             attempts = {"n": 0}
 
             def flaky_rmtree(path, *args, **kwargs):
-                attempts["n"] += 1
-                if attempts["n"] == 1:
+                if Path(path).parent == base and attempts["n"] == 0:
+                    attempts["n"] += 1
                     raise PermissionError("owned by container runner uid")
                 return real_rmtree(path, *args, **kwargs)
 
