@@ -1,23 +1,18 @@
 # Keep runners ready
 
-The controller keeps one runner online for each role.
-After a job, the controller clears that role's work files and starts a new container.
-The server stays online.
+In permanent mode, the controller keeps one online runner per role on a dedicated VPS. After each job, the controller wipes that role's work directory and starts a fresh container.
 
-| Role | Example repository | Last workflow label | What the job gets |
+| Role | Example repo | Last label | What the job gets |
 | --- | --- | --- | --- |
-| General | `alex/widget` | `widget` | Minimal Linux runner (`zstd`, `jq`, `ripgrep`) |
-| Database | `alex/widget` | `widget-db` | A separate rootless Docker engine |
-| Browser, optional | `alex/site` | `site` | Browser libraries and fonts |
+| General | `alex/widget` | `widget` | Minimal runner (`zstd`, `jq`, `ripgrep`) |
+| Database | `alex/widget` | `widget-db` | Separate rootless Docker engine |
+| Browser (optional) | `alex/site` | `site` | Playwright browser libraries and fonts |
 
-General and database runners share a repository. The browser runner uses a second repository under the same owner.
-Only combine repositories whose maintainers trust each other.
-Permanent runners derive labels from lowercase repository names. They ignore `pools.json`.
+General and database share `--repo`; browser uses `--browser-repo` under the same owner. Combine repos only when their maintainers trust each other. Permanent mode derives labels from lowercase repo names and ignores `pools.json`.
 
 ## Preview the roles
 
-Run this command offline with Python 3.12 on Linux. Copy the printed `runs-on` line for each job.
-Pass `--arch arm64` for an ARM64 server.
+Preview offline with Python 3.12+ (add `--arch arm64` for ARM64 servers):
 
 ```sh
 runr permanent --host build-01 --repo alex/widget --browser-repo alex/site --bootstrap root@203.0.113.8
@@ -25,60 +20,36 @@ runr permanent --host build-01 --repo alex/widget --browser-repo alex/site --boo
 
 ## Repository access
 
-Use a private repository without forks. Sign into GitHub CLI with administrator access.
-By default, runr requires the personal owner as the only collaborator.
-
-For a team, disable forking and add `--trusted-writer LOGIN` for each reviewed writer.
-This option switches both repositories to the same list of trusted writers.
-The list includes the owner. Review workflow triggers and dependencies before installation.
+Use private repos without forks and a `gh` login with admin rights. By default, `runr` requires the personal owner as sole collaborator.
+For teams, disable forking on the repos and pass `--trusted-writer LOGIN` for each reviewed writer (this applies to all roles).
 
 ## Prepare the controller
 
-Use Linux with Python 3.12, GitHub CLI, systemd user services and Tailscale.
-Enable user lingering so the services can run after logout.
-Make sure those services can find `gh` and `tailscale` and use your GitHub login.
-
-Choose a unique Tailscale name. The examples use `build-01`.
-Replace every example address and repository before you apply a setup.
+Use Linux with Python 3.12+, `gh`, `tailscale`, and systemd user services with lingering enabled (`loginctl enable-linger "$USER"`). Pick a unique Tailscale hostname for the worker (`build-01` below).
 
 ## Install on a fresh server
 
-Use x86-64 or arm64 Debian 12 or 13, or Ubuntu 22.04 or 24.04.
-The server needs systemd, user namespaces, FUSE, TUN and 14 GiB free under `/var/lib`.
-Start without Docker or Tailscale. Use SSH on port 22 with root or passwordless sudo.
+Start with a clean Debian 12/13 or Ubuntu 22.04/24.04 VPS (x86-64 or arm64) without Docker or Tailscale. It needs systemd, user namespaces, FUSE, TUN, 14 GiB free under `/var/lib`, and SSH on port 22 with root or passwordless sudo.
 
-Verify the provider SSH key and save it in your known hosts file.
-Test console access before installation. Allow Tailscale SSH to the administrator and `ciworker` from the controller.
-The installer blocks public SSH on port 22 after it checks private access.
+Save the provider SSH host key in `~/.ssh/known_hosts`, test your provider's rescue console, and allow Tailscale SSH from the controller to both your admin user and `ciworker`. After confirming Tailscale SSH works, the installer blocks public SSH on port 22.
 
-Preview the files on the controller. Omit `--browser-repo` for two roles.
+Render an offline preview first (omit `--browser-repo` for two roles), inspect it, then apply:
 
 ```sh
 runr permanent --host build-01 --repo alex/widget --browser-repo alex/site \
   --bootstrap root@203.0.113.8 --output "$HOME/runr-preview"
-```
 
-Review the preview directory. Apply the same settings when ready.
-
-```sh
 runr permanent --host build-01 --repo alex/widget --browser-repo alex/site \
   --bootstrap root@203.0.113.8 --apply
 ```
 
-Approve the Tailscale sign-in link privately.
-For unattended enrollment, add `--auth-key-file` with the path to an owner-only, single-use key.
+Approve the Tailscale sign-in link privately, or pass `--auth-key-file` with an owner-only single-use key.
 
-The installer enables unattended package updates and disables automatic reboots.
-It installs Docker, Tailscale, bridge rules and a restricted command for `ciworker`.
-It builds the images and starts the controller services.
-The weekly image check selects a stable runner release at least seven days old, verifies the listener version, swaps the local tag, and prunes old images.
+The installer enables unattended security updates without auto-reboot, installs Docker, Tailscale, `ci_guard`, and restricted `ci-control` sudo for `ciworker`, builds the images, and starts the controller services. A weekly worker timer rebuilds images from stable `actions/runner` releases at least 7 days old and prunes old layers.
 
 ## Install on an existing Tailscale server
 
-Use an empty, dedicated server with Docker Engine, Compose v2, BuildKit, nftables, curl, jq, diff and flock.
-Keep the same hardware and systemd requirements.
-The non-root account needs local Docker access and passwordless sudo.
-This path leaves SSH access and package updates under your control.
+Bring an empty VPS that already has Docker Engine, Compose v2, BuildKit, `nftables`, `curl`, `jq`, `diff`, and `flock`, plus a non-root account with Docker access and passwordless sudo. SSH access and OS updates stay under your control.
 
 ```sh
 runr permanent --host build-01 --repo alex/widget --user admin --ip 100.100.20.30
@@ -87,48 +58,36 @@ runr permanent --host build-01 --repo alex/widget --user admin --ip 100.100.20.3
 
 ## Verify the installation
 
-On the controller, check the services and GitHub registrations.
-Include `ci-build-01-worker@browser.service` if you chose the browser role.
+On the controller (include `ci-build-01-worker@browser.service` if enabled):
 
 ```sh
 systemctl --user is-active ci-build-01-worker@general.service ci-build-01-worker@db.service ci-build-01-health.timer
 python3 -IB "$HOME/.local/share/runr/build-01/controller/runner-health.py"
 ```
 
-Expect each role to report `idle` or `busy`.
-On the worker, check the database engine and image timer.
+Every role should report `idle` or `busy`. On the worker, verify rootless DinD, the image timer, and the firewall:
 
 ```sh
-sudo /usr/local/sbin/ci-control db verify
+sudo /usr/local/sbin/ci-control db verify    # look for name=rootless
 systemctl is-active ci-images.timer
 sudo nft list table inet ci_guard
 ```
 
-Look for `name=rootless`. Fresh installations also provide `sudo /usr/local/sbin/infra-verify`.
-[Queue a test job](../README.md#queue-a-test-job) for each role.
-Use each role's printed `runs-on` line in the matching repository.
-Check the runner name for the prefix `ci-build-01-`.
+Fresh installs also include `sudo /usr/local/sbin/infra-verify`. [Queue a test job](../README.md#queue-a-test-job) for each role using its printed `runs-on` line.
 
-## Recover after a failure
+## Upgrade, retire, or recover
 
-If private SSH fails during setup, check the provider console.
-The installer schedules removal of the temporary SSH rule after three minutes.
-It cancels that timer once it confirms private access and saves the rule.
-Verify access before closing the console.
+If Tailscale SSH fails during lockdown, wait 3 minutes for the automatic rollback timer or use your provider console.
+Check controller logs with `journalctl --user -u 'ci-build-01-worker@*'` and worker image logs with `journalctl -u ci-images.service`.
 
-Inspect the controller log with `journalctl --user -u 'ci-build-01-worker@*'`.
-Check `journalctl -u ci-images.service` on the worker for build errors.
-A failed install can leave packages, files or services behind.
-
-Repeat the same command to check a healthy installation.
-To update an existing server (new `runr` release, updated `--trusted-writer` list, or adding `--browser-repo`), use `--upgrade`:
+Update an existing server in place without stopping running jobs:
 
 ```sh
 runr permanent --host build-01 --repo alex/widget --upgrade
 runr permanent --host build-01 --repo alex/widget --upgrade --admin ubuntu --apply
 ```
 
-To retire a server cleanly on the controller and delete offline registrations, use `--retire`:
+Retire controller units and delete offline registrations:
 
 ```sh
 runr permanent --host build-01 --repo alex/widget --retire

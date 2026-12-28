@@ -1,37 +1,35 @@
 # Troubleshooting
 
-Start with `runr doctor` on the controller to confirm `python3`, `gh`, `ssh`, `tailscale`, `openssl`, and `colab` are on `PATH`.
+Run `runr doctor` on the controller first to verify `python3`, `gh`, `ssh`, `tailscale`, `openssl`, and `colab` are on `PATH`.
 
 ## No matching queued job
 
-`runr remote` and `runr-colab` print the exact repository and `runs-on` selector they expect.
+`runr remote` and `runr-colab` print the exact repository and `runs-on` line they look for.
 
-- Verify the workflow file is on the default branch and triggered by the repository owner (or a listed `--trusted-writer`).
+- Make sure the workflow is on the default branch and was triggered by the repo owner (or a listed `--trusted-writer`).
 - Check queued jobs and current runners with `runr status OWNER/REPO`.
-- Remember GitHub labels must match the exact set printed by `runr workflow`.
+- Job labels must match the printed set exactly; extra or missing labels will not match.
 
 ## Private repository or collaborator check failed
 
-By default, `runr` requires a private personal repository with zero forks and the owner as sole collaborator.
-
-- For organization or team repositories, disable forking in repository settings and pass `--trusted-writer LOGIN` (or set `"trusted_writers"` in `pools.json`).
-- Verify your `gh` account has repository admin permission (`gh auth status`).
+By default, `runr` requires a private personal repo with zero forks and the owner as the only collaborator.
+For teams or organizations, disable forking in GitHub settings, pass `--trusted-writer LOGIN` (or set `trusted_writers` in `pools.json`), and confirm `gh auth status` has repo admin access.
 
 ## Container DNS fails behind `ci_guard`
 
-`guard.nft` drops container egress to RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT/Tailscale (`100.64.0.0/10`), and link-local (`169.254.0.0/16`).
-If your host already had an `/etc/docker/daemon.json` without public DNS servers and `/etc/resolv.conf` points to a private resolver or Tailscale MagicDNS (`100.100.100.100`), add `"dns": ["1.1.1.1", "8.8.8.8"]` to `/etc/docker/daemon.json` and restart Docker.
+`guard.nft` blocks container traffic to private IPs, CGNAT/Tailscale (`100.64.0.0/10`), and link-local addresses (`169.254.0.0/16`).
+If your host already had `/etc/docker/daemon.json` without public resolvers and `/etc/resolv.conf` points to a private VPC resolver or Tailscale MagicDNS (`100.100.100.100`), add `"dns": ["1.1.1.1", "8.8.8.8"]` to `/etc/docker/daemon.json` and restart Docker.
 
-## `ci_guard` missing after reboot
+## `ci_guard` disappears after reboot
 
 Check `sudo nft list table inet ci_guard` and `systemctl status ci-guard.service`.
-Ensure `ci-guard.service` includes `After=local-fs.target nftables.service` so default `/etc/nftables.conf` does not flush rules after `ci-guard` loads.
+Make sure `ci-guard.service` has `After=local-fs.target nftables.service`, otherwise Debian/Ubuntu's default `/etc/nftables.conf` flushes all tables after `ci-guard` loads.
 
 ## SSH host setup rejected
 
-- `runr setup` refuses hosts that already have running/stopped containers or `/opt/ci-worker`. Use a clean dedicated VM.
-- Ensure the SSH host key is already in `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` rejects unknown keys).
-- For non-root logins, confirm passwordless sudo works (`ssh HOST sudo -n true`).
+- `runr setup` refuses machines that already have containers or `/opt/ci-worker`. Start with a clean VM.
+- Save the host's SSH key in `~/.ssh/known_hosts` first (`StrictHostKeyChecking=yes` refuses unknown keys).
+- For non-root logins, confirm `ssh HOST sudo -n true` succeeds.
 
 ## Permanent worker shows `offline` or `missing`
 
@@ -53,11 +51,11 @@ sudo journalctl -u ci-images.service -n 50 --no-pager
 
 ## Google Colab runtime stuck or failed
 
-Check active sessions and balance with the same auth mode you used:
+Check active runtimes with the same auth flag you used to launch:
 
 ```sh
 colab --auth=adc usage
 colab --auth=adc stop -s SESSION
 ```
 
-Omit `--auth=adc` if using local keyring OAuth. Clean up unused GitHub registrations with `runr cleanup OWNER/REPO --apply`.
+Drop `--auth=adc` for keyring OAuth. Clean up leftover GitHub registrations with `runr cleanup OWNER/REPO --apply`.

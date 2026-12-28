@@ -1,106 +1,84 @@
 # runr
 
-Run a GitHub Actions job on your own Linux machine or a temporary Google Colab machine.
-Each runner accepts one job. You decide whether to keep the machine.
+Run GitHub Actions jobs on your own Linux machines or temporary Google Colab VMs.
+Each runner takes one job, then throws away its container or VM so state does not pile up between runs.
 
-| Setup | Guide | Isolation | Docker / DB | Tailscale | Cold start |
+| Mode | Guide | Isolation | Docker in jobs | Tailscale | Cold start |
 | --- | --- | --- | --- | --- | --- |
-| Temporary SSH host | [Run one Docker job](docs/ssh.md) | Docker + `ci_guard` | Container job | Optional | ~10-20s warm |
-| Always-on VPS | [Keep runners ready](docs/permanent.md) | Docker + rootless DinD | Yes (`db` role) | Required | ~5-15s |
-| Private worker invite | [Invite a worker](docs/invite.md) | Docker or native | Docker mode | Required | ~10-20s warm |
-| Google Colab runtime | [Run one Colab job](colab/README.md) | Native ephemeral VM | No | Not used | ~1-2 min |
+| Temporary SSH host | [SSH guide](docs/ssh.md) | Docker + `ci_guard` | No | Optional | ~10-20s warm |
+| Always-on VPS | [Permanent guide](docs/permanent.md) | Docker + rootless DinD | Yes (`db` role) | Required | ~5-15s |
+| Private worker invite | [Invite guide](docs/invite.md) | Docker or native | No | Required | ~10-20s warm |
+| Google Colab | [Colab guide](colab/README.md) | Native VM | No | Not used | ~1-2 min |
 
-Use a private repository whose workflows and dependencies you trust.
-Read [what a job can access](SECURITY.md) before connecting a worker.
-See [architecture](docs/architecture.md), [upgrading](docs/upgrading.md), and [troubleshooting](docs/troubleshooting.md) for day-2 operations.
-To change or maintain `runr`, read the [developer guide](docs/developer-guide.md).
+Use private repositories whose workflows and dependencies you trust.
+Read [SECURITY.md](SECURITY.md) before connecting a machine.
+For maintenance and internals, see [architecture](docs/architecture.md), [developer guide](docs/developer-guide.md), [upgrading](docs/upgrading.md), and [troubleshooting](docs/troubleshooting.md).
 
 ## Install
 
-Run this on the Linux machine that controls your workers. Use Bash 4+, curl, GNU tar and Python 3.12 or later.
+Run this on your Linux controller (needs Bash 4+, `curl`, GNU `tar`, and Python 3.12+).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oddsdefier/runr/main/install.sh | bash
 ```
 
-Review [install.sh](install.sh) before running it. The installer resolves the latest release tag, verifies the archive SHA-256 against `checksums.txt`, and installs `runr` and `runr-colab` in `~/.local/bin`.
-Set `RUNR_VERSION=v0.1.0` to pin a release. Run the command again to upgrade; old versions are pruned automatically.
-If your shell cannot find the commands, run `export PATH="$HOME/.local/bin:$PATH"`.
+Read [install.sh](install.sh) first if you prefer. It fetches the latest release tag, checks its SHA-256 against `checksums.txt`, and installs `runr` and `runr-colab` into `~/.local/bin`.
+Set `RUNR_VERSION=v0.1.0` to pin a version. Re-running upgrades cleanly and removes older copies.
+If your shell does not find the commands, add `export PATH="$HOME/.local/bin:$PATH"`.
 
-Or install as a standard zero-dependency Python package with `uv` or `pipx`:
+You can also install `runr` as a standard zero-dependency Python package with `uv` or `pipx`:
 
 ```sh
 uv tool install git+https://github.com/oddsdefier/runr.git@v0.1.0
 ```
 
-To install and [prepare a dedicated SSH host](docs/ssh.md#before-you-start) in one command, replace `build-host` with your verified SSH target.
+To install and [prepare a fresh SSH host](docs/ssh.md#before-you-start) in one command:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oddsdefier/runr/main/install.sh | bash -s -- setup build-host --apply
 ```
 
-This changes the remote firewall and can restart Docker. Omit `--apply` to preview the remote changes.
-Run `runr doctor` to check local prerequisites, `runr status OWNER/REPO` to inspect runners, `runr cleanup OWNER/REPO` to remove offline registrations, or `runr uninstall` to remove curl-installed binaries.
-
-## Try it offline
-
-Replace `alex/widget` with your repository and `build-host` with your SSH target.
-
-```sh
-runr workflow alex/widget
-runr setup build-host --pool alex/widget
-```
-
-The first command prints a test workflow. The second previews host changes and the Docker image.
-Neither command writes files or contacts a server.
+Omit `--apply` to preview the remote changes first.
+Use `runr doctor` to check local tools, `runr status OWNER/REPO` to inspect runners, `runr cleanup OWNER/REPO` to remove offline registrations, and `runr uninstall` to remove a `curl` install.
 
 ## Set up the controller
 
-The controller runs `runr` and holds your GitHub credentials. Install the [GitHub CLI](https://cli.github.com/) there.
-By default, sign in as the personal owner of a private repository without forks or other collaborators.
-For teams or organization repositories with forking disabled, pass `--trusted-writer LOGIN` (or set `trusted_writers` in `pools.json`).
+The controller holds your GitHub login and mints one-job registrations. Install the [GitHub CLI](https://cli.github.com/) there and sign in:
 
 ```sh
 gh auth login --hostname github.com
 ```
 
-Skip sign-in if `gh auth status` already shows the expected login.
+By default, `runr` expects a private personal repository with zero forks and no other collaborators.
+For teams or organizations, disable forking on the repo and pass `--trusted-writer LOGIN` (or list `trusted_writers` in `pools.json`).
 
 ## Queue a test job
 
-Save the output of `runr workflow alex/widget` as `.github/workflows/runr-check.yml` in the **target repository**.
-For Colab, use `runr-colab alex/widget --workflow` instead.
-If you already have a workflow, copy just the printed `runs-on` line into the job.
+Print a starter workflow offline, then save it as `.github/workflows/runr-check.yml` on your target repo's default branch.
 
-Put the workflow on the default branch. In GitHub Actions, select **Check runr** and choose **Run workflow**.
-Start temporary workers after you queue the job. Permanent workers pick it up automatically.
+```sh
+runr workflow alex/widget
+```
 
-## Set up an SSH host and run one job
+For Colab, run `runr-colab alex/widget --workflow` instead.
+If you already have a workflow, copy just the `runs-on` line into your job, then trigger **Check runr** from GitHub Actions.
 
-Use a [fresh, dedicated host](docs/ssh.md#before-you-start) with a verified SSH key and root or passwordless sudo.
-The installer can restart Docker and changes the host firewall.
+## Run your first SSH job
+
+Point `runr` at a [dedicated Linux VM](docs/ssh.md#before-you-start) with a verified SSH host key and root or passwordless sudo:
 
 ```sh
 runr remote alex/widget build-host --setup
 ```
 
-An empty queue skips setup. Omit `--setup` for later jobs.
-You can also [prepare the host before you queue a job](docs/ssh.md#prepare-the-host-before-you-queue-a-job).
-
-Temporary workers check the repository, the actor who started or reran the workflow, and the exact job labels.
-GitHub assigns the job. Another worker can claim it first.
-Check the runner name and the job result in GitHub Actions.
+If no matching job is queued, `runr` exits without touching the host.
+When a job is waiting, it installs Docker and firewall rules, builds the image, registers one runner, and runs the job. Drop `--setup` on later runs, or [prep the host ahead of time](docs/ssh.md#prepare-the-host-before-you-queue-a-job).
 
 ## Customize a temporary worker
 
-Passing `alex/widget` selects the `widget` label, `x64` architecture, and the [general image](src/runr/assets/images/general.Dockerfile).
-The worker needs two CPUs, 4 GiB of available memory and 6 GiB free on the Docker disk (or `/tmp` in native mode).
-The default job uses no GPU.
+Passing `alex/widget` uses the `widget` label, `x64` architecture, the [general image](src/runr/assets/images/general.Dockerfile), 2 CPUs, 4 GiB RAM, and 6 GiB free disk.
 
-Use a named pool for a different label, image, custom `dockerfile`, architecture (`x64` or `arm64`), resource limit, or `trusted_writers` list.
-Create `~/.config/runr/pools.json` or point `RUNR_CONFIG` at another file.
-A source checkout also accepts `pools.json` beside `runr`.
-Each entry needs a repository. Omit any settings that match the defaults.
+To override any of those (or pick `arm64`, the [browser image](src/runr/assets/images/browser.Dockerfile), a custom `dockerfile`, or `trusted_writers`), put named pools in `~/.config/runr/pools.json` (or point `RUNR_CONFIG` at another path):
 
 ```json
 {
@@ -110,34 +88,22 @@ Each entry needs a repository. Omit any settings that match the defaults.
 }
 ```
 
-Use the pool name in both commands. Passing the full repository name always selects the defaults.
+Then pass the pool name instead of `owner/repo`:
 
 ```sh
 runr workflow web
 runr remote web build-host
 ```
 
-The [browser image](src/runr/assets/images/browser.Dockerfile) includes browser libraries and fonts.
-Custom Dockerfiles receive `ARG RUNNER_VERSION` and are tagged by content hash (`runr-custom-<hash>:<version>`), so edits rebuild automatically.
-See [pools.example.json](pools.example.json) for all settings.
-Docker limits CPU, memory, swap and PIDs. Native jobs use the machine's installed software.
+Custom Dockerfiles receive `ARG RUNNER_VERSION` and get content-hashed tags (`runr-custom-<hash>:<version>`), so editing the file triggers a rebuild automatically.
+See [pools.example.json](pools.example.json) for all fields. Pool names allow up to 32 lowercase letters, digits, dots, underscores, or hyphens, and cannot start with `colab-` or match platform labels like `linux`.
 
-Pool labels accept up to 32 lowercase letters, numbers, dots, underscores or hyphens.
-Start with a letter or number. Reserve `colab-` for Colab and avoid platform labels like `linux`.
-Use a short pool name if your repository name conflicts with these rules.
+## Check changes locally
 
-## Check a change offline
-
-Run the full check suite from the source directory with Python 3.12, Docker Compose v2, Bash and OpenSSL.
+Run the full offline suite (Python 3.12+, Bash, OpenSSL, and Docker Compose v2):
 
 ```sh
 make check
 ```
 
-Or run the unit tests directly:
-
-```sh
-PYTHONPATH=src python3 -B -m unittest -v
-```
-
-[Runner Up](https://github.com/kunchenguid/runner-up) inspired the split between the controller and workers.
+[Runner Up](https://github.com/kunchenguid/runner-up) inspired the controller/worker split.
