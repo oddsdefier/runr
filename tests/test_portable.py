@@ -493,6 +493,31 @@ class Portable(unittest.TestCase):
         self.assertEqual(caps["disk_gib"], 12)
         self.assertEqual(seen_paths, ["/mnt/ci-work"])
 
+    def test_docker_join_labels_container_with_pool_repo_and_member(self):
+        calls = []
+        handoff = json.dumps(
+            {
+                "pool": self.pool,
+                "jit": "FAKE_JIT",
+                "container_name": "runr-abcdef012345",
+                "member_name": "worker-a",
+            }
+        )
+        caps = {
+            "cpu": 3,
+            "ram_gib": 8,
+            "disk_gib": 10,
+            "gpu": False,
+            "arch": "x86_64",
+            "docker": True,
+        }
+        worker.join(handoff, caps, "docker", lambda args, **opts: calls.append(args))
+        cmd = calls[-1]
+        self.assertIn("runr.managed=1", cmd)
+        self.assertIn(f"runr.pool={self.pool['label']}", cmd)
+        self.assertIn(f"runr.repo={self.pool['repo']}", cmd)
+        self.assertIn("runr.member=worker-a", cmd)
+
     def test_arm64_pool_uses_arm64_label_and_accepts_aarch64(self):
         pool = dict(self.pool, arch="arm64")
         self.assertEqual(

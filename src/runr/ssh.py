@@ -64,7 +64,15 @@ def _recipe_source(pool, profile):
 
 
 def send_worker(
-    ssh, pools, command, jit=None, *, container_name=None, timeout=None, work_dir=None
+    ssh,
+    pools,
+    command,
+    jit=None,
+    *,
+    container_name=None,
+    timeout=None,
+    work_dir=None,
+    member_name=None,
 ):
     if work_dir is not None:
         work_dir = worker.validate_work_dir(work_dir)
@@ -86,6 +94,8 @@ def send_worker(
                 ticket["timeout_seconds"] = int(timeout)
         if work_dir is not None:
             ticket["work_dir"] = work_dir
+        if member_name is not None:
+            ticket["member_name"] = member_name
         data["ticket"] = ticket
     effective_timeout = (
         timeout

@@ -1696,3 +1696,61 @@ if 'python3 -IB' in cmd:
         self.assertEqual(payloads[0].get("work_dir"), "/mnt/ci-work")
         self.assertEqual(payloads[1].get("work_dir"), "/mnt/ci-work")
         self.assertEqual(payloads[1]["ticket"].get("work_dir"), "/mnt/ci-work")
+
+    def test_list_managed_containers_and_reconcile_ignore_other_fleet_members(self):
+        from runr.fleet.config import load_fleet
+        from runr.fleet.models import AccessHandle
+        from runr.fleet.provider import list_managed_containers
+        from runr.fleet.providers.ssh import SshProvider
+        from runr.fleet.scheduler import FleetCoordinator
+        from runr.fleet.state import FleetStore
+
+        docker_ps_out = (
+            "runr-111111111111|vm|widget\n"
+            "runr-222222222222|other-member|other-pool\n"
+            "runr-333333333333||other-pool\n"
+            "runr-444444444444||\n"
+        )
+        killed = []
+
+        def fake_cmd(args, **kwargs):
+            joined = " ".join(args)
+            if "docker ps --filter label=runr.managed=1" in joined:
+                return subprocess.CompletedProcess(
+                    args, 0, stdout=docker_ps_out, stderr=""
+                )
+            if "docker rm -f" in joined:
+                killed.append(joined)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if "python3 -IB -c" in joined:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout='{"cpu":4,"ram_gib":8,"disk_gib":42,"arch":"x86_64","docker":true,"gpu":false,"ci_guard":true}\n',
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        access = AccessHandle(ssh_target="build-vm")
+        scoped = list_managed_containers(
+            access, member_name="vm", pools=("widget",), command=fake_cmd
+        )
+        self.assertEqual(scoped, ("runr-111111111111", "runr-444444444444"))
+
+        # Reconcile --inventory --apply must never kill other-member/other-pool containers.
+        self.path.write_text(json.dumps(self.config))
+        fleet = load_fleet(self.path)
+        prov = SshProvider(command=fake_cmd)
+        coord = FleetCoordinator(
+            fleet,
+            FleetStore(self.state),
+            providers={"ssh": prov},
+            list_runners_fn=lambda repo: [],
+        )
+        report = coord.reconcile(pools=[], check_inventory=True, apply=True)
+        stray_names = sorted(
+            item["container_name"] for item in report["stray_containers"]
+        )
+        self.assertEqual(stray_names, ["runr-111111111111", "runr-444444444444"])
+        self.assertFalse(any("runr-222222222222" in cmd for cmd in killed))
+        self.assertFalse(any("runr-333333333333" in cmd for cmd in killed))

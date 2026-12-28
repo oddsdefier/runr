@@ -777,6 +777,12 @@ def join(ticket, caps, mode, run=subprocess.run):
             or not re.fullmatch(r"runr-[0-9a-f]{12,32}", cname)
         ):
             raise ValueError("Invalid container name")
+        member_name = data.get("member_name")
+        if member_name is not None and (
+            not isinstance(member_name, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,39}", member_name)
+        ):
+            raise ValueError("Invalid member name")
         timeout_seconds = data.get("timeout_seconds")
         if timeout_seconds is not None and (
             type(timeout_seconds) is not int or timeout_seconds < 1
@@ -832,7 +838,20 @@ def join(ticket, caps, mode, run=subprocess.run):
                     ]
                 )
             if cname is not None:
-                cmd.extend(["--name", cname, "--label", "runr.managed=1"])
+                cmd.extend(
+                    [
+                        "--name",
+                        cname,
+                        "--label",
+                        "runr.managed=1",
+                        "--label",
+                        f"runr.pool={pool['label']}",
+                        "--label",
+                        f"runr.repo={pool['repo']}",
+                    ]
+                )
+                if member_name is not None:
+                    cmd.extend(["--label", f"runr.member={member_name}"])
             if pool["gpu"]:
                 cmd.extend(["--gpus", "all"])
             cmd.extend(

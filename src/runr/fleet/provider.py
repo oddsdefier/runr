@@ -183,11 +183,13 @@ def ssh_cmd_for_access(access: AccessHandle) -> list[str]:
 def list_managed_containers(
     access: AccessHandle,
     *,
+    member_name: str | None = None,
+    pools: tuple[str, ...] | list[str] | None = None,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> tuple[str, ...]:
     cmd = [
         *ssh_cmd_for_access(access),
-        "docker ps --filter label=runr.managed=1 --format '{{.Names}}'",
+        'docker ps --filter label=runr.managed=1 --format \'{{.Names}}|{{.Label "runr.member"}}|{{.Label "runr.pool"}}\'',
     ]
     try:
         res = command(
@@ -200,11 +202,27 @@ def list_managed_containers(
         )
     except subprocess.SubprocessError as err:
         raise classify_ssh_failure(err) from None
+    allowed_pools: set[str] | None = None
+    if pools is not None and "*" not in pools:
+        allowed_pools = {
+            p.partition("/")[2].lower() if "/" in p else p.lower() for p in pools
+        }
     names = []
-    for line in (res.stdout or "").splitlines():
-        name = line.strip()
-        if CONTAINER_NAME_RE.fullmatch(name):
-            names.append(name)
+    for raw_line in (res.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("|") if "|" in line else line.split("\t")
+        name = parts[0].strip()
+        if not CONTAINER_NAME_RE.fullmatch(name):
+            continue
+        c_member = parts[1].strip() if len(parts) > 1 else ""
+        c_pool = parts[2].strip().lower() if len(parts) > 2 else ""
+        if c_member and member_name is not None and c_member != member_name:
+            continue
+        if c_pool and allowed_pools is not None and c_pool not in allowed_pools:
+            continue
+        names.append(name)
     return tuple(sorted(names))
 
 
@@ -245,6 +263,7 @@ def execute_ssh_docker_job(
     container_name: str,
     timeout: int,
     work_dir: str | None = None,
+    member_name: str | None = None,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> JobOutcome:
     if not CONTAINER_NAME_RE.fullmatch(container_name):
@@ -260,6 +279,7 @@ def execute_ssh_docker_job(
             container_name=container_name,
             timeout=timeout,
             work_dir=work_dir,
+            member_name=member_name,
         )
         return JobOutcome(
             status=JobStatus.COMPLETED,
@@ -414,7 +434,12 @@ class DockerProvider(ManagedProvider):
                 error="Host ci_guard firewall rules are missing or inactive. Run 'runr fleet setup --apply'.",
                 expires_at=expires_at,
             )
-        containers = list_managed_containers(access, command=self._command)
+        containers = list_managed_containers(
+            access,
+            member_name=member.name,
+            pools=member.pools,
+            command=self._command,
+        )
         return HealthReport(
             member=member.name,
             provider=self.name,
@@ -470,6 +495,7 @@ class DockerProvider(ManagedProvider):
             container_name=container_name,
             timeout=timeout,
             work_dir=member.settings.get("work_dir"),
+            member_name=member.name,
             command=self._command,
         )
 
