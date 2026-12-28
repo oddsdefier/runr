@@ -138,7 +138,8 @@ It skips failed workers for the remaining drain. Three consecutive failures open
 A provider rate limit delays new starts there. A fresh drain checks GitHub again before registering workers.
 
 State lives in SQLite WAL (`fleet.db`) under `~/.local/state/runr/fleet` unless you set `RUNR_FLEET_STATE_DIR`, with `state.json` and rotating `events.jsonl` mirrors for quick inspection.
-Keep this directory private (`0700`). SQLite records monotonic fencing tokens, controller heartbeats, explicit worker states, persisted provider cooldowns, indexed event metrics (separating worker exit status from GitHub job conclusions), and provider balance snapshots for cost-drift reconciliation.
+Keep this directory private (`0700`). SQLite records leader leases, monotonic fencing tokens, controller heartbeats, explicit worker states, persisted provider cooldowns, indexed event metrics (separating worker exit status from GitHub job conclusions), and provider balance snapshots for cost-drift reconciliation.
+For multi-controller HA, install `runr[ha]` (`psycopg`) and configure `"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "leader_ttl_seconds": 60}` in `fleet.json`; leader election and strict fence-token enforcement prevent stale controllers from duplicating ownership during failover.
 Cached Docker images embed `runr.recipe_sha256` and rebuild automatically when a Dockerfile changes.
 Multiple repositories poll concurrently per cycle, and shutdowns run in bounded parallel batches so one slow host does not stall the fleet.
 

@@ -22,6 +22,7 @@ from runr.fleet.models import (
     MemberSpec,
     PermanentError,
     ProviderConfig,
+    StorageConfig,
 )
 
 SUPPORTED_VERSION = 1
@@ -36,6 +37,7 @@ FORBIDDEN_SECRET_KEYS = frozenset(
     {
         "api_key",
         "apikey",
+        "dsn",
         "token",
         "access_token",
         "password",
@@ -46,9 +48,10 @@ FORBIDDEN_SECRET_KEYS = frozenset(
     }
 )
 MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 BOAT_SANDBOX_RE = re.compile(r"^bx_[a-zA-Z0-9_-]{4,64}$")
 ALLOWED_TOP_KEYS = frozenset(
-    {"version", "defaults", "providers", "members", "github_app"}
+    {"version", "defaults", "providers", "members", "github_app", "storage"}
 )
 ALLOWED_DEFAULT_KEYS = {field.name for field in fields(FleetDefaults)}
 ALLOWED_PROVIDER_KEYS: dict[str, frozenset[str]] = {
@@ -523,6 +526,33 @@ def _parse_github_app(raw: Any) -> GitHubAppConfig | None:
     )
 
 
+def _parse_storage(raw: Any) -> StorageConfig:
+    if raw is None:
+        return StorageConfig()
+    if not isinstance(raw, dict):
+        raise PermanentError("fleet.json 'storage' must be an object")
+    allowed = {"backend", "dsn_env", "leader_ttl_seconds"}
+    unknown = raw.keys() - allowed
+    if unknown:
+        raise PermanentError(f"Unknown storage fields: {', '.join(sorted(unknown))}")
+    backend = str(raw.get("backend") or "sqlite").strip().lower()
+    if backend not in ("sqlite", "postgres"):
+        raise PermanentError("storage.backend must be 'sqlite' or 'postgres'")
+    dsn_env = str(raw.get("dsn_env") or "RUNR_FLEET_DSN").strip()
+    if not ENV_VAR_RE.fullmatch(dsn_env):
+        raise PermanentError(
+            f"storage.dsn_env must be an uppercase environment variable name, got {dsn_env!r}"
+        )
+    ttl = (
+        _positive_int(
+            raw["leader_ttl_seconds"], "storage.leader_ttl_seconds", minimum=5
+        )
+        if "leader_ttl_seconds" in raw
+        else 60
+    )
+    return StorageConfig(backend=backend, dsn_env=dsn_env, leader_ttl_seconds=ttl)
+
+
 def load_fleet(path: Path | None = None) -> FleetConfig:
     target = fleet_config_path() if path is None else Path(path)
     if not target.is_file():
@@ -557,6 +587,7 @@ def load_fleet(path: Path | None = None) -> FleetConfig:
     defaults = _parse_defaults(data.get("defaults"))
     providers = _parse_providers(data.get("providers"))
     github_app = _parse_github_app(data.get("github_app"))
+    storage = _parse_storage(data.get("storage"))
     raw_members = data.get("members")
     if not isinstance(raw_members, list) or not raw_members:
         raise PermanentError("fleet.json 'members' must be a non-empty list")
@@ -579,6 +610,7 @@ def load_fleet(path: Path | None = None) -> FleetConfig:
         providers=providers,
         members=tuple(members),
         github_app=github_app,
+        storage=storage,
     )
 
 

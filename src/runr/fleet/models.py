@@ -111,6 +111,11 @@ class PermanentError(FleetError):
     retryable = False
 
 
+class StaleLeaderError(FleetError):
+    code = "stale_leader"
+    retryable = False
+
+
 @dataclass(frozen=True)
 class Capabilities:
     arch: str = "x64"
@@ -201,6 +206,22 @@ class GitHubAppConfig:
 
 
 @dataclass(frozen=True)
+class StorageConfig:
+    backend: str = "sqlite"
+    dsn_env: str = "RUNR_FLEET_DSN"
+    leader_ttl_seconds: int = 60
+
+
+@dataclass(frozen=True)
+class LeaderLease:
+    scope: str
+    leader_id: str
+    fence_token: int
+    acquired_at: float
+    expires_at: float
+
+
+@dataclass(frozen=True)
 class FleetConfig:
     version: int
     path: Path
@@ -208,6 +229,7 @@ class FleetConfig:
     providers: dict[str, ProviderConfig]
     members: tuple[MemberSpec, ...]
     github_app: GitHubAppConfig | None = None
+    storage: StorageConfig = field(default_factory=StorageConfig)
 
     def member_by_name(self, name: str) -> MemberSpec:
         for member in self.members:

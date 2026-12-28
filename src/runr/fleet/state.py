@@ -21,7 +21,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from runr.fleet.models import PermanentError, WorkerState, redact
+from runr.fleet.models import (
+    LeaderLease,
+    PermanentError,
+    StaleLeaderError,
+    WorkerState,
+    redact,
+)
 
 MAX_EVENT_LOG_BYTES = 10 * 1024 * 1024
 MAX_EVENT_ROTATIONS = 3
@@ -32,6 +38,13 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS leader_leases (
+    scope TEXT PRIMARY KEY,
+    leader_id TEXT NOT NULL,
+    fence_token INTEGER NOT NULL,
+    acquired_at REAL NOT NULL,
+    expires_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS leases (
     lease_id TEXT PRIMARY KEY,
@@ -376,11 +389,171 @@ class FleetStore:
             self._sync_from_legacy_json(conn)
             return self._read_state_from_db(conn)
 
-    def update(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+    def _assert_fence_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        require_fence_token: int | None,
+        *,
+        scope: str = "fleet-drain",
+    ) -> None:
+        if require_fence_token is None:
+            return
+        meta_token = int(self._get_meta(conn, "fence_token", 0) or 0)
+        row = conn.execute(
+            "SELECT leader_id, fence_token FROM leader_leases WHERE scope = ?",
+            (scope,),
+        ).fetchone()
+        leader_token = int(row[1]) if row is not None else 0
+        current = max(meta_token, leader_token)
+        if require_fence_token < current or (
+            row is not None and int(row[1]) != require_fence_token
+        ):
+            raise StaleLeaderError(
+                f"Stale controller fence token {require_fence_token} (active: {current})"
+            )
+
+    def acquire_leader(
+        self,
+        scope: str = "fleet-drain",
+        *,
+        leader_id: str | None = None,
+        ttl_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> LeaderLease:
+        ts = time.time() if now is None else float(now)
+        lid = leader_id or f"{socket.gethostname()}:{os.getpid()}"
+        with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT leader_id, fence_token, acquired_at, expires_at "
+                    "FROM leader_leases WHERE scope = ?",
+                    (scope,),
+                ).fetchone()
+                if row is not None and float(row[3]) > ts and str(row[0]) != lid:
+                    raise StaleLeaderError(
+                        f"Leadership for {scope!r} is held by {row[0]!r}"
+                    )
+                meta_token = int(self._get_meta(conn, "fence_token", 0) or 0)
+                existing_token = int(row[1]) if row is not None else 0
+                next_token = max(meta_token, existing_token) + 1
+                expires_at = ts + float(ttl_seconds)
+                conn.execute(
+                    "INSERT INTO leader_leases(scope, leader_id, fence_token, acquired_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(scope) DO UPDATE SET "
+                    "leader_id = excluded.leader_id, fence_token = excluded.fence_token, "
+                    "acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
+                    (scope, lid, next_token, ts, expires_at),
+                )
+                self._set_meta(conn, "fence_token", next_token)
+                self._set_meta(conn, "controller_id", lid)
+                conn.execute("COMMIT")
+                return LeaderLease(
+                    scope=scope,
+                    leader_id=lid,
+                    fence_token=next_token,
+                    acquired_at=ts,
+                    expires_at=expires_at,
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def renew_leader(
+        self,
+        scope: str = "fleet-drain",
+        *,
+        leader_id: str,
+        fence_token: int,
+        ttl_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> LeaderLease:
+        ts = time.time() if now is None else float(now)
+        expires_at = ts + float(ttl_seconds)
+        with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT leader_id, fence_token, acquired_at FROM leader_leases WHERE scope = ?",
+                    (scope,),
+                ).fetchone()
+                if (
+                    row is None
+                    or str(row[0]) != leader_id
+                    or int(row[1]) != fence_token
+                ):
+                    raise StaleLeaderError(
+                        f"Lost leadership for {scope!r} (token {fence_token})"
+                    )
+                conn.execute(
+                    "UPDATE leader_leases SET expires_at = ? "
+                    "WHERE scope = ? AND leader_id = ? AND fence_token = ?",
+                    (expires_at, scope, leader_id, fence_token),
+                )
+                conn.execute("COMMIT")
+                return LeaderLease(
+                    scope=scope,
+                    leader_id=leader_id,
+                    fence_token=fence_token,
+                    acquired_at=float(row[2]),
+                    expires_at=expires_at,
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def release_leader(
+        self,
+        scope: str = "fleet-drain",
+        *,
+        leader_id: str,
+        fence_token: int,
+    ) -> bool:
+        with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "DELETE FROM leader_leases WHERE scope = ? AND leader_id = ? AND fence_token = ?",
+                    (scope, leader_id, fence_token),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def current_leader(
+        self, scope: str = "fleet-drain", *, now: float | None = None
+    ) -> LeaderLease | None:
+        ts = time.time() if now is None else float(now)
+        with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
+            row = conn.execute(
+                "SELECT leader_id, fence_token, acquired_at, expires_at "
+                "FROM leader_leases WHERE scope = ?",
+                (scope,),
+            ).fetchone()
+            if row is None or float(row[3]) <= ts:
+                return None
+            return LeaderLease(
+                scope=scope,
+                leader_id=str(row[0]),
+                fence_token=int(row[1]),
+                acquired_at=float(row[2]),
+                expires_at=float(row[3]),
+            )
+
+    def update(
+        self,
+        fn: Callable[[dict[str, Any]], Any],
+        *,
+        require_fence_token: int | None = None,
+    ) -> Any:
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             self._sync_from_legacy_json(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._assert_fence_unlocked(conn, require_fence_token)
                 state = self._read_state_from_db(conn)
                 result = fn(state)
                 self._write_state_to_db(conn, state)
@@ -605,6 +778,7 @@ class FleetStore:
         target: str,
         pid: int | None = None,
         fence_token: int | None = None,
+        require_fence_token: int | None = None,
     ) -> None:
         owner_pid = os.getpid() if pid is None else pid
         token = self.current_fence_token() if fence_token is None else fence_token
@@ -620,7 +794,7 @@ class FleetStore:
                 "started_at": time.time(),
             }
 
-        self.update(_mut)
+        self.update(_mut, require_fence_token=require_fence_token)
 
     def clear_vm_started(self, member: str) -> None:
         def _mut(state: dict[str, Any]) -> None:
@@ -630,13 +804,18 @@ class FleetStore:
 
         self.update(_mut)
 
-    def upsert_lease(self, lease: dict[str, Any]) -> None:
+    def upsert_lease(
+        self,
+        lease: dict[str, Any],
+        *,
+        require_fence_token: int | None = None,
+    ) -> None:
         lease_id = str(lease["lease_id"])
 
         def _mut(state: dict[str, Any]) -> None:
             state["leases"][lease_id] = dict(lease)
 
-        self.update(_mut)
+        self.update(_mut, require_fence_token=require_fence_token)
 
     def close_lease(self, lease_id: str, status: str, detail: str = "") -> None:
         def _mut(state: dict[str, Any]) -> None:

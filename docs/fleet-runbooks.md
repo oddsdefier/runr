@@ -33,6 +33,14 @@ To move to a replacement Linux controller:
 
 If the old controller disk was completely lost without a backup, start with a fresh state directory and run `./runr fleet reconcile --inventory --pool alex/widget --apply` while no jobs are running. Check `boat list` and `gh api repos/OWNER/REPO/actions/runners` before enabling the service.
 
+### Multi-controller PostgreSQL HA failover
+
+When using `"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "leader_ttl_seconds": 60}`:
+
+- Only the controller holding the active `fleet-drain` leader lease dispatches jobs; standby controllers exit or wait until the lease expires.
+- After `leader_ttl_seconds`, a standby controller acquires leadership with a strictly higher `fence_token`.
+- Any fenced write (`upsert_lease`, `record_vm_started`, `renew_leader`) from a partitioned stale controller fails immediately with `StaleLeaderError`, aborting that controller before duplicate ownership can occur.
+
 ## 2. Credential rotation
 
 ### GitHub App private key (recommended)

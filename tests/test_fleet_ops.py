@@ -368,6 +368,7 @@ class FleetSchedulerScaleTests(unittest.TestCase):
         p2 = load_pool(self.home / "pools.json", "alex/r2")
 
         poll_barrier = Barrier(2, timeout=3)
+        exec_barrier = Barrier(2, timeout=3)
         stop_barrier = Barrier(2, timeout=3)
         polled_once = {"alex/r1": False, "alex/r2": False}
         queues = {"alex/r1": [101], "alex/r2": [202]}
@@ -396,9 +397,14 @@ class FleetSchedulerScaleTests(unittest.TestCase):
         prov.health.side_effect = lambda m, access=None, pools=(): HealthReport(
             member=m.name, provider="ssh", healthy=True, state="running"
         )
-        prov.execute_job.return_value = JobOutcome(
-            status=JobStatus.COMPLETED, exit_code=0, duration_seconds=5.0
-        )
+
+        def parallel_exec(member, access, pool, jit, *, container_name, timeout):
+            exec_barrier.wait()
+            return JobOutcome(
+                status=JobStatus.COMPLETED, exit_code=0, duration_seconds=5.0
+            )
+
+        prov.execute_job.side_effect = parallel_exec
 
         def parallel_stop(member, *, force=False):
             stop_barrier.wait()
@@ -411,6 +417,8 @@ class FleetSchedulerScaleTests(unittest.TestCase):
 
         prov.stop.side_effect = parallel_stop
         store = FleetStore(self.state_dir)
+        import time as _time
+
         coord = FleetCoordinator(
             load_fleet(self.cfg_path),
             store,
@@ -424,7 +432,7 @@ class FleetSchedulerScaleTests(unittest.TestCase):
                 "status": "completed",
                 "conclusion": "failure",
             },
-            sleep=lambda s: None,
+            sleep=lambda s: _time.sleep(0.05),
         )
         report = coord.drain([p1, p2], max_jobs=2)
         self.assertEqual(report["completed"], 2, report)
@@ -935,3 +943,343 @@ class FleetWebhookTests(unittest.TestCase):
             with urllib.request.urlopen(other_req, timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
             self.assertFalse(srv.wake_event.is_set())
+
+
+class FleetHighAvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cfg_path = self.home / "fleet.json"
+        self.state_dir = self.home / "state"
+        self.state_dir.mkdir()
+
+    def test_leader_election_failover_and_fencing_prevent_duplicate_ownership(self):
+        from runr.fleet.models import StaleLeaderError
+
+        store = FleetStore(self.state_dir)
+        now = 1000.0
+
+        # Controller A acquires leadership with fence_token=1.
+        lease_a = store.acquire_leader(
+            "fleet-drain", leader_id="ctrl-a", ttl_seconds=60.0, now=now
+        )
+        self.assertEqual(lease_a.leader_id, "ctrl-a")
+        self.assertEqual(lease_a.fence_token, 1)
+
+        # Controller B cannot steal leadership while A's lease is active.
+        with self.assertRaises(StaleLeaderError):
+            store.acquire_leader(
+                "fleet-drain", leader_id="ctrl-b", ttl_seconds=60.0, now=now + 30.0
+            )
+
+        # Controller A freezes past TTL (now + 70s). Controller B takes over with fence_token=2.
+        lease_b = store.acquire_leader(
+            "fleet-drain", leader_id="ctrl-b", ttl_seconds=60.0, now=now + 70.0
+        )
+        self.assertEqual(lease_b.leader_id, "ctrl-b")
+        self.assertEqual(lease_b.fence_token, 2)
+
+        # Stale Controller A wakes up: renewal, lease write, and VM ownership write ALL fail.
+        with self.assertRaises(StaleLeaderError):
+            store.renew_leader(
+                "fleet-drain",
+                leader_id="ctrl-a",
+                fence_token=lease_a.fence_token,
+                ttl_seconds=60.0,
+                now=now + 75.0,
+            )
+        with self.assertRaises(StaleLeaderError):
+            store.upsert_lease(
+                dict(
+                    lease_id="stale0000001",
+                    member="vm",
+                    provider="ssh",
+                    target="build",
+                    repo="alex/widget",
+                    container_name="runr-stale0000001",
+                    pid=123,
+                    expires_at=now + 500,
+                ),
+                require_fence_token=lease_a.fence_token,
+            )
+        with self.assertRaises(StaleLeaderError):
+            store.record_vm_started(
+                "vm",
+                "ssh",
+                "run-a",
+                target="build",
+                fence_token=lease_a.fence_token,
+                require_fence_token=lease_a.fence_token,
+            )
+        self.assertFalse(store.load()["leases"])
+
+        # Controller B's fenced writes succeed and release clears leadership cleanly.
+        store.upsert_lease(
+            dict(
+                lease_id="fresh0000002",
+                member="vm",
+                provider="ssh",
+                target="build",
+                repo="alex/widget",
+                container_name="runr-fresh0000002",
+                pid=456,
+                expires_at=now + 500,
+            ),
+            require_fence_token=lease_b.fence_token,
+        )
+        self.assertIn("fresh0000002", store.load()["leases"])
+        store.release_leader(
+            "fleet-drain", leader_id="ctrl-b", fence_token=lease_b.fence_token
+        )
+        self.assertIsNone(store.current_leader("fleet-drain", now=now + 75.0))
+
+    def test_postgres_backend_config_validation_and_fenced_failover(self):
+        import sqlite3
+
+        from runr.fleet.config import load_fleet
+        from runr.fleet.ha import PostgresFleetStore
+        from runr.fleet.models import PermanentError, StaleLeaderError
+
+        # Raw DSN credentials in fleet.json are rejected; dsn_env is required.
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "storage": {
+                        "backend": "postgres",
+                        "dsn": "postgres://user:pass@db/fleet",
+                    },
+                    "members": [
+                        {
+                            "name": "vm",
+                            "provider": "ssh",
+                            "target": "build",
+                            "pools": ["alex/widget"],
+                        }
+                    ],
+                }
+            )
+        )
+        with self.assertRaises(PermanentError):
+            load_fleet(self.cfg_path)
+
+        # Valid storage block parses cleanly.
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "storage": {
+                        "backend": "postgres",
+                        "dsn_env": "RUNR_FLEET_DSN",
+                        "leader_ttl_seconds": 45,
+                    },
+                    "members": [
+                        {
+                            "name": "vm",
+                            "provider": "ssh",
+                            "target": "build",
+                            "pools": ["alex/widget"],
+                        }
+                    ],
+                }
+            )
+        )
+        fleet = load_fleet(self.cfg_path)
+        self.assertEqual(fleet.storage.backend, "postgres")
+        self.assertEqual(fleet.storage.dsn_env, "RUNR_FLEET_DSN")
+        self.assertEqual(fleet.storage.leader_ttl_seconds, 45)
+
+        # Exercise PostgresFleetStore SQL contract through a DB-API 2.0 adapter over in-memory SQLite.
+        shared_db = self.home / "pg_sim.db"
+
+        class _PgShimCursor:
+            def __init__(self, cur):
+                self._cur = cur
+
+            @property
+            def rowcount(self):
+                return self._cur.rowcount
+
+            def execute(self, sql, params=()):
+                translated = sql.replace("%s", "?").replace(
+                    "SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT"
+                )
+                self._cur.execute(translated, params)
+                return self
+
+            def fetchone(self):
+                return self._cur.fetchone()
+
+            def fetchall(self):
+                return self._cur.fetchall()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._cur.close()
+
+        class _PgShimConn:
+            def __init__(self, raw):
+                self._raw = raw
+
+            def cursor(self):
+                return _PgShimCursor(self._raw.cursor())
+
+            def commit(self):
+                self._raw.commit()
+
+            def rollback(self):
+                self._raw.rollback()
+
+            def close(self):
+                self._raw.close()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                if exc[0] is None:
+                    self.commit()
+                else:
+                    self.rollback()
+                self.close()
+
+        def connect():
+            return _PgShimConn(sqlite3.connect(shared_db, timeout=10.0))
+
+        pg_a = PostgresFleetStore("postgresql://sim/fleet", connect_fn=connect)
+        pg_b = PostgresFleetStore("postgresql://sim/fleet", connect_fn=connect)
+        la = pg_a.acquire_leader(
+            "fleet-drain", leader_id="node-a", ttl_seconds=30.0, now=100.0
+        )
+        self.assertEqual(la.fence_token, 1)
+        with self.assertRaises(StaleLeaderError):
+            pg_b.acquire_leader(
+                "fleet-drain", leader_id="node-b", ttl_seconds=30.0, now=110.0
+            )
+        lb = pg_b.acquire_leader(
+            "fleet-drain", leader_id="node-b", ttl_seconds=30.0, now=140.0
+        )
+        self.assertEqual(lb.fence_token, 2)
+        with self.assertRaises(StaleLeaderError):
+            pg_a.upsert_lease(
+                dict(
+                    lease_id="dup1",
+                    member="vm",
+                    provider="ssh",
+                    target="build",
+                    repo="alex/widget",
+                    container_name="runr-dup1",
+                    pid=1,
+                    expires_at=500,
+                ),
+                require_fence_token=la.fence_token,
+            )
+        pg_b.upsert_lease(
+            dict(
+                lease_id="ok2",
+                member="vm",
+                provider="ssh",
+                target="build",
+                repo="alex/widget",
+                container_name="runr-ok2",
+                pid=2,
+                expires_at=500,
+            ),
+            require_fence_token=lb.fence_token,
+        )
+        self.assertIn("ok2", pg_b.load()["leases"])
+        self.assertNotIn("dup1", pg_b.load()["leases"])
+
+    def test_drain_aborts_immediately_when_leadership_is_lost(self):
+        from unittest.mock import Mock
+
+        from runr.config import load_pool
+        from runr.fleet.config import load_fleet
+        from runr.fleet.scheduler import FleetCoordinator
+
+        cfg = {
+            "version": 1,
+            "defaults": {"poll_interval_seconds": 1},
+            "storage": {"backend": "sqlite", "leader_ttl_seconds": 5},
+            "members": [
+                {
+                    "name": "vm",
+                    "provider": "ssh",
+                    "target": "build",
+                    "pools": ["alex/widget"],
+                }
+            ],
+        }
+        self.cfg_path.write_text(json.dumps(cfg))
+        pool = load_pool(self.home / "pools.json", "alex/widget")
+        store = FleetStore(self.state_dir)
+        now = [1000.0]
+
+        def sleep_and_steal(seconds):
+            # Advance past TTL and let another controller take over leadership.
+            now[0] += 10.0
+            store.acquire_leader(
+                "fleet-drain", leader_id="ctrl-takeover", ttl_seconds=60.0, now=now[0]
+            )
+
+        coord = FleetCoordinator(
+            load_fleet(self.cfg_path),
+            store,
+            queue_fn=lambda p: [],
+            authorize_fn=Mock(),
+            clock=lambda: now[0],
+            sleep=sleep_and_steal,
+        )
+        report = coord.drain([pool], watch=True, max_minutes=5.0)
+        self.assertEqual(report["reason"], "leadership_lost")
+        self.assertTrue(report["errors"])
+
+    def test_wake_clears_start_record_on_definite_auth_rejection_but_keeps_on_timeout(
+        self,
+    ):
+        from unittest.mock import Mock
+
+        from runr.fleet.config import load_fleet
+        from runr.fleet.models import AuthError, TransientError
+        from runr.fleet.scheduler import FleetCoordinator
+
+        cfg = {
+            "version": 1,
+            "members": [
+                {
+                    "name": "paid",
+                    "provider": "boat",
+                    "sandbox_id": "bx_test1234",
+                    "pools": ["alex/widget"],
+                }
+            ],
+        }
+        self.cfg_path.write_text(json.dumps(cfg))
+        fleet = load_fleet(self.cfg_path)
+        member = fleet.members[0]
+        store = FleetStore(self.state_dir)
+
+        def fail_auth(m, *, before_start):
+            before_start()
+            raise AuthError("api_key_action_forbidden: sandbox.resume")
+
+        prov = Mock()
+        prov.start.side_effect = fail_auth
+        coord = FleetCoordinator(fleet, store, providers={"boat": prov})
+        with self.assertRaises(AuthError):
+            coord.wake(member, "run-auth")
+        self.assertFalse(
+            store.load()["members"].get("paid", {}).get("started_by_fleet")
+        )
+
+        def fail_timeout(m, *, before_start):
+            before_start()
+            raise TransientError("Boat resume timed out")
+
+        prov.start.side_effect = fail_timeout
+        with self.assertRaises(TransientError):
+            coord.wake(member, "run-timeout")
+        self.assertTrue(store.load()["members"]["paid"]["started_by_fleet"])

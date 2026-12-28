@@ -18,6 +18,7 @@ from runr.fleet.config import (
     load_fleet,
 )
 from runr.fleet.deploy import install_systemd_units, render_systemd_units
+from runr.fleet.ha import open_store
 from runr.fleet.health import evaluate_health
 from runr.fleet.models import MemberMode, PermanentError
 from runr.fleet.scheduler import FleetCoordinator
@@ -358,12 +359,19 @@ def _stop_main(argv: list[str]) -> None:
         sys.exit(1)
 
 
+def _default_store():
+    cfg = fleet_config_path()
+    if cfg.is_file():
+        return open_store(load_fleet(cfg))
+    return FleetStore()
+
+
 def _unpause_main(argv: list[str]) -> None:
     argparse.ArgumentParser(
         prog="runr fleet unpause",
         description="Clear the fleet emergency pause latch.",
     ).parse_args(argv)
-    store = FleetStore()
+    store = _default_store()
     paused, reason = store.is_paused()
     if not paused:
         print("Fleet is not paused.")
@@ -431,7 +439,7 @@ def _metrics_main(argv: list[str]) -> None:
     )
     parser.add_argument("--json", action="store_true", help="emit JSON metrics")
     args = parser.parse_args(argv)
-    summary = FleetStore().summarize_metrics(since_hours=args.since)
+    summary = _default_store().summarize_metrics(since_hours=args.since)
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
         return
@@ -665,8 +673,8 @@ def _backup_main(argv: list[str]) -> None:
     )
     parser.add_argument("output", type=Path, help="destination .db file path")
     args = parser.parse_args(argv)
-    dest = FleetStore().backup(args.output)
-    print(f"Wrote consistent fleet SQLite backup to {dest}")
+    dest = _default_store().backup(args.output)
+    print(f"Wrote consistent fleet state backup to {dest}")
 
 
 def main(argv: list[str]) -> None:
