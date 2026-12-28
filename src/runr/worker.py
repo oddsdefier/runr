@@ -114,6 +114,166 @@ def _free_gib(path):
             target = target.parent
 
 
+_REQUIRED_EGRESS_V4 = (
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+)
+_REQUIRED_EGRESS_V6 = ("fc00::/7", "fe80::/10")
+
+
+def _parse_nft_chains(rules):
+    chains = {}
+    current = None
+    depth = 0
+    for raw in rules.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if current is None:
+            match = re.match(r"^chain\s+([A-Za-z0-9_.-]+)\s*\{(.*)$", line)
+            if match:
+                current = match.group(1)
+                chains[current] = []
+                depth = 1 + match.group(2).count("{") - match.group(2).count("}")
+                if depth <= 0:
+                    current = None
+            continue
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            body = line.rstrip("}").strip()
+            if body:
+                chains[current].append(body)
+            current = None
+        else:
+            chains[current].append(line)
+    return chains
+
+
+def _rule_matches_iface(line, direction, iface):
+    return bool(
+        re.search(
+            rf'\b{direction}\s+(?:"{re.escape(iface)}"|\{{[^}}]*"{re.escape(iface)}"[^}}]*\}})',
+            line,
+        )
+    )
+
+
+def _rule_verdict(line):
+    has_drop = bool(re.search(r"\b(?:drop|reject)\b", line))
+    has_accept = bool(re.search(r"\baccept\b", line))
+    if has_drop and not has_accept:
+        return "drop"
+    if has_accept and not has_drop:
+        return "accept"
+    return None
+
+
+def _input_chain_isolates_bridges(lines):
+    hook_line = next(
+        (
+            line
+            for line in lines
+            if re.search(r"\btype\s+filter\s+hook\s+input\b", line)
+        ),
+        None,
+    )
+    if hook_line is None:
+        return False
+    default_drop = bool(re.search(r"\bpolicy\s+drop\b", hook_line))
+    dropped = set()
+    for line in lines:
+        if line is hook_line:
+            continue
+        if re.fullmatch(
+            r"(?:counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?\s+)?accept", line
+        ):
+            return False
+        verdict = _rule_verdict(line)
+        for iface in ("docker0", "br-*"):
+            if _rule_matches_iface(line, "iifname", iface):
+                if verdict == "accept":
+                    return False
+                if verdict == "drop":
+                    dropped.add(iface)
+    return default_drop or dropped == {"docker0", "br-*"}
+
+
+def _egress_chain_blocks_private(lines):
+    blocked_v4 = set()
+    blocked_v6 = set()
+    for line in lines:
+        verdict = _rule_verdict(line)
+        if verdict == "accept":
+            return False
+        if verdict != "drop":
+            continue
+        if re.search(r"\bip\s+daddr\b", line):
+            for cidr in _REQUIRED_EGRESS_V4:
+                if cidr in line:
+                    blocked_v4.add(cidr)
+        if re.search(r"\bip6\s+daddr\b", line):
+            for cidr in _REQUIRED_EGRESS_V6:
+                if cidr in line:
+                    blocked_v6.add(cidr)
+    return blocked_v4 == set(_REQUIRED_EGRESS_V4) and blocked_v6 == set(
+        _REQUIRED_EGRESS_V6
+    )
+
+
+def _forward_chain_isolates_bridges(lines, chains):
+    hook_line = next(
+        (
+            line
+            for line in lines
+            if re.search(r"\btype\s+filter\s+hook\s+forward\b", line)
+        ),
+        None,
+    )
+    if hook_line is None:
+        return False
+    default_drop = bool(re.search(r"\bpolicy\s+drop\b", hook_line))
+    egress_targets = {}
+    inbound_blocked = set()
+    for line in lines:
+        if line is hook_line:
+            continue
+        verdict = _rule_verdict(line)
+        jump = re.search(r"\bjump\s+([A-Za-z0-9_.-]+)\b", line)
+        for iface in ("docker0", "br-*"):
+            if _rule_matches_iface(line, "iifname", iface):
+                if verdict == "accept" and iface not in egress_targets:
+                    return False
+                if jump and iface not in egress_targets:
+                    egress_targets[iface] = jump.group(1)
+            if _rule_matches_iface(line, "oifname", iface):
+                if verdict == "accept" and "new" in line:
+                    return False
+                if verdict == "drop" and re.search(r"\bct\s+state\b.*\bnew\b", line):
+                    inbound_blocked.add(iface)
+    if set(egress_targets) != {"docker0", "br-*"}:
+        return False
+    if not (default_drop or inbound_blocked == {"docker0", "br-*"}):
+        return False
+    return all(
+        target in chains and _egress_chain_blocks_private(chains[target])
+        for target in set(egress_targets.values())
+    )
+
+
+def _has_bridge_guard(rules):
+    chains = _parse_nft_chains(rules)
+    if not chains:
+        return False
+    has_input = any(_input_chain_isolates_bridges(lines) for lines in chains.values())
+    has_forward = any(
+        _forward_chain_isolates_bridges(lines, chains) for lines in chains.values()
+    )
+    return has_input and has_forward
+
+
 def _ci_guard_active():
     env = dict(os.environ)
     path = env.get("PATH", "/usr/bin:/bin")
@@ -121,24 +281,32 @@ def _ci_guard_active():
         if extra not in path.split(":"):
             path = f"{path}:{extra}"
     env["PATH"] = path
-    cmd = ["nft", "list", "table", "inet", "ci_guard"]
-    if os.geteuid() != 0:
-        cmd = ["sudo", "-n", *cmd]
-    try:
-        rules = subprocess.check_output(
-            cmd, stderr=subprocess.DEVNULL, text=True, timeout=6, env=env
+    prefix = ["nft"] if os.geteuid() == 0 else ["sudo", "-n", "nft"]
+
+    def run_nft(*args):
+        return subprocess.check_output(
+            [*prefix, *args], stderr=subprocess.DEVNULL, text=True, timeout=6, env=env
         )
+
+    try:
+        if _has_bridge_guard(run_nft("list", "table", "inet", "ci_guard")):
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        tables = run_nft("list", "tables")
     except (OSError, subprocess.SubprocessError):
         return False
-    required = (
-        "chain input",
-        "chain forward",
-        "chain container_egress",
-        "jump container_egress",
-        "169.254.0.0/16",
-        "100.64.0.0/10",
-    )
-    return all(token in rules for token in required)
+    for line in tables.splitlines():
+        match = re.fullmatch(r"\s*table\s+inet\s+([A-Za-z0-9_.-]+)\s*", line)
+        if not match or match.group(1) == "ci_guard":
+            continue
+        try:
+            if _has_bridge_guard(run_nft("list", "table", "inet", match.group(1))):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
 
 
 def probe():

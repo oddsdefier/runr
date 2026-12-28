@@ -1557,3 +1557,87 @@ if 'python3 -IB' in cmd:
             side_effect=subprocess.CalledProcessError(1, ["nft"]),
         ):
             self.assertFalse(worker._ci_guard_active())
+
+    def test_worker_ci_guard_probe_accepts_equivalent_inet_table_and_rejects_weak_rules(
+        self,
+    ):
+        from unittest.mock import patch
+
+        from runr import worker
+
+        equivalent_nft = """table inet bridge_guard {
+	chain input {
+		type filter hook input priority filter - 10; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
+		counter packets 0 bytes 0 drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "docker0" jump container_egress
+		iifname "br-*" jump container_egress
+		oifname "docker0" ct state new counter packets 0 bytes 0 drop
+		oifname "br-*" ct state new counter packets 0 bytes 0 drop
+	}
+
+	chain container_egress {
+		oifname "tailscale0" counter packets 0 bytes 0 drop
+		ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter packets 0 bytes 0 drop
+		ip6 daddr { fc00::/7, fe80::/10 } counter packets 0 bytes 0 drop
+	}
+}
+"""
+
+        def fake_nft(cmd, **kwargs):
+            tail = cmd[-4:]
+            if tail == ["list", "table", "inet", "ci_guard"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd[-2:] == ["list", "tables"]:
+                return "table ip filter\ntable inet bridge_guard\n"
+            if tail == ["list", "table", "inet", "bridge_guard"]:
+                return equivalent_nft
+            raise AssertionError(f"unexpected nft command: {cmd}")
+
+        with patch.object(worker.subprocess, "check_output", side_effect=fake_nft):
+            self.assertTrue(worker._ci_guard_active())
+
+        # Weak ruleset: input accepts docker0 despite drop policy.
+        weak_input = equivalent_nft.replace(
+            'iifname "lo" accept',
+            'iifname "lo" accept\n\t\tiifname "docker0" accept',
+        )
+        # Weak ruleset: missing metadata CIDR 169.254.0.0/16.
+        weak_egress = equivalent_nft.replace("169.254.0.0/16, ", "")
+        # Weak ruleset: missing inbound forward block on br-*.
+        weak_forward = equivalent_nft.replace(
+            'oifname "br-*" ct state new counter packets 0 bytes 0 drop', ""
+        )
+        # Weak ruleset: egress rule accepts instead of dropping.
+        weak_verdict = equivalent_nft.replace(
+            "192.168.0.0/16 } counter packets 0 bytes 0 drop",
+            "192.168.0.0/16 } counter packets 0 bytes 0 accept",
+        )
+        for label, bad_rules in (
+            ("weak_input", weak_input),
+            ("weak_egress", weak_egress),
+            ("weak_forward", weak_forward),
+            ("weak_verdict", weak_verdict),
+        ):
+            with self.subTest(case=label):
+                with patch.object(
+                    worker.subprocess,
+                    "check_output",
+                    side_effect=lambda cmd, r=bad_rules, **kw: (
+                        "table inet bridge_guard\n"
+                        if cmd[-2:] == ["list", "tables"]
+                        else (
+                            r
+                            if cmd[-1] == "bridge_guard"
+                            else (_ for _ in ()).throw(
+                                subprocess.CalledProcessError(1, cmd)
+                            )
+                        )
+                    ),
+                ):
+                    self.assertFalse(worker._ci_guard_active())

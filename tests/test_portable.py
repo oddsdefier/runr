@@ -312,6 +312,11 @@ class Portable(unittest.TestCase):
         worker.join(handoff, caps, "docker", lambda args, **opts: calls.append(args))
         cmd = calls[-1]
         self.assertIn("--init", cmd)
+        self.assertIn("--cap-drop=ALL", cmd)
+        self.assertIn("--security-opt=no-new-privileges", cmd)
+        self.assertIn("--pids-limit=768", cmd)
+        self.assertIn(f"--cpus={self.pool['cpu']}", cmd)
+        self.assertIn(f"--memory={self.pool['ram_gib']}g", cmd)
         self.assertIn(f"--memory-swap={self.pool['ram_gib']}g", cmd)
 
     def test_arm64_pool_uses_arm64_label_and_accepts_aarch64(self):
