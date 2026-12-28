@@ -1,12 +1,20 @@
 #!/bin/bash
 set -euo pipefail
-[[ $EUID == 0 && ${1:-} == prepare-ci-worker ]] || exit 2
+[[ $EUID == 0 && ${1:-} == prepare-ci-worker && $# -eq 4 ]] || exit 2
 IFS= read -r enrollment_key
 exec </dev/null
 host=$2
 repo=$3
+mode=$4
+[[ $host =~ ^[a-z][a-z0-9-]{0,30}[a-z0-9]$ && "$host" != localhost ]] || exit 2
+[[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$ ]] || exit 2
+case "$mode" in
+  new|resume) ;;
+  *) exit 2 ;;
+esac
 exec 3>&1 1>&2
 trap 'echo "Bootstrap stopped at line $LINENO" >&2' ERR
+trap 'rm -f -- /etc/apt/keyrings/ci-docker.asc.pending /etc/apt/keyrings/ci-tailscale.gpg.pending' EXIT
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 umask 022
@@ -64,11 +72,15 @@ Unattended-Upgrade::Automatic-Reboot "false";
 APT
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
   install -d -m 755 /etc/apt/keyrings
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  test ! -L /etc/apt/keyrings/ci-docker.asc.pending
+  rm -f -- /etc/apt/keyrings/ci-docker.asc.pending
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 \
     "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/ci-docker.asc.pending
   echo "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570  /etc/apt/keyrings/ci-docker.asc.pending" | sha256sum -c -
   mv /etc/apt/keyrings/ci-docker.asc.pending /etc/apt/keyrings/ci-docker.asc
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  test ! -L /etc/apt/keyrings/ci-tailscale.gpg.pending
+  rm -f -- /etc/apt/keyrings/ci-tailscale.gpg.pending
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 \
     "https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg" -o /etc/apt/keyrings/ci-tailscale.gpg.pending
   echo "3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  /etc/apt/keyrings/ci-tailscale.gpg.pending" | sha256sum -c -
   mv /etc/apt/keyrings/ci-tailscale.gpg.pending /etc/apt/keyrings/ci-tailscale.gpg

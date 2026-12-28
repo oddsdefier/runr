@@ -15,6 +15,7 @@ from runr import ASSETS, PACKAGE_ROOT, config, github, lock, worker
 
 REMOTE_WORKER = """
 import hashlib, json, pathlib, runpy, sys, tempfile, pwd, os
+os.umask(0o077)
 data = json.load(sys.stdin)
 identity = pathlib.Path("/etc/machine-id").read_bytes()
 if not identity.strip() or hashlib.sha256(identity).hexdigest() == data["controller"]:
@@ -25,6 +26,12 @@ with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     (root/'images').mkdir()
     for name, source in data['files'].items():
+        if not isinstance(name, str) or not isinstance(source, str):
+            raise ValueError("Invalid worker payload")
+        if name != 'worker.py' and not (
+            name.startswith('images/') and '/' not in name[7:] and name[7:] not in ('', '.', '..')
+        ):
+            raise ValueError("Invalid worker payload path")
         (root/name).write_text(source)
     worker = runpy.run_path(str(root/'worker.py'))
     if 'ticket' in data:
@@ -51,7 +58,7 @@ def _sanitize_pool(pool):
 
 def _recipe_source(pool, profile):
     if pool["image"] == "custom":
-        return Path(pool["dockerfile"]).read_text()
+        return config.read_dockerfile(pool["dockerfile"], pool["dockerfile_hash"])
     return (ASSETS / "images" / f"{profile}.Dockerfile").read_text()
 
 
@@ -91,7 +98,16 @@ def validate_target(target):
             ip = ipaddress.IPv6Address(raw_host)
         except ValueError:
             raise ValueError("Expected a verified SSH target") from None
-        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        mapped = ip.ipv4_mapped
+        if (
+            ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_multicast
+            or (
+                mapped is not None
+                and (mapped.is_loopback or mapped.is_unspecified or mapped.is_multicast)
+            )
+        ):
             raise ValueError("Refusing protected host or restricted ciworker account")
         return
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", host, re.ASCII):
@@ -207,6 +223,7 @@ def run(
     command=subprocess.run,
     *,
     prepare=False,
+    authorize=github.authorize,
 ):
     if "exclusive_label" in pool:
         raise ValueError("Expected a normal pool and verified SSH target")
@@ -215,6 +232,10 @@ def run(
     if job is None:
         config.no_job(pool, "SSH")
         return
+    if pool.get("trusted_writers"):
+        authorize(pool["repo"], trusted_writers=pool["trusted_writers"])
+    else:
+        authorize(pool["repo"])
 
     ssh = ssh_command(target)
     if prepare:

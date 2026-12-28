@@ -18,6 +18,7 @@ DEFAULTS = {
     "arch": "x64",
 }
 MAX_DOCKERFILE_BYTES = 65536
+MAX_CONFIG_BYTES = 262144
 
 
 def checkout_root():
@@ -34,29 +35,76 @@ def config_path():
     return local if local.is_file() else Path.home() / ".config/runr/pools.json"
 
 
-def _resolve_dockerfile(raw, base_dir):
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("Set dockerfile to a readable file path")
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = (base_dir / candidate).resolve()
-    else:
-        candidate = candidate.resolve()
-    with os.fdopen(
-        os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    ) as stream:
+def _read_regular_file(
+    path, *, max_bytes, nofollow=True, require_non_empty=False, label="file"
+):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_size == 0
-            or info.st_size > MAX_DOCKERFILE_BYTES
+            or (require_non_empty and info.st_size == 0)
+            or info.st_size > max_bytes
         ):
             raise ValueError(
-                f"Custom dockerfile must be a non-empty regular file <= 64 KiB: {candidate}"
+                f"{label} must be a {'non-empty ' if require_non_empty else ''}regular file <= {max_bytes} bytes: {path}"
             )
-        content = stream.read()
+        raw = stream.read(max_bytes + 1)
+    if (require_non_empty and not raw) or len(raw) > max_bytes:
+        raise ValueError(
+            f"{label} must be a {'non-empty ' if require_non_empty else ''}regular file <= {max_bytes} bytes: {path}"
+        )
+    return raw.decode("utf-8")
+
+
+def _resolve_dockerfile(raw, base_dir):
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("Set dockerfile to a readable file path")
+    rel = Path(raw)
+    if rel.is_absolute():
+        if rel.is_symlink():
+            raise ValueError(f"Refusing symlinked dockerfile: {rel}")
+        candidate = rel
+    else:
+        cur = base_dir.resolve()
+        for part in rel.parts:
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink in dockerfile path: {cur}")
+        candidate = cur
+    content = _read_regular_file(
+        candidate,
+        max_bytes=MAX_DOCKERFILE_BYTES,
+        nofollow=True,
+        require_non_empty=True,
+        label="Custom dockerfile",
+    )
     digest = hashlib.sha256(content.encode()).hexdigest()[:12]
     return str(candidate), digest
+
+
+def read_dockerfile(path, expected_hash):
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing symlinked dockerfile: {candidate}")
+    content = _read_regular_file(
+        candidate,
+        max_bytes=MAX_DOCKERFILE_BYTES,
+        nofollow=True,
+        require_non_empty=True,
+        label="Custom dockerfile",
+    )
+    digest = hashlib.sha256(content.encode()).hexdigest()[:12]
+    if digest != expected_hash:
+        raise ValueError(f"Custom dockerfile changed after load: {candidate}")
+    return content
 
 
 def load_pool(path, name, *, colab=False, trusted_writers=None):
@@ -66,7 +114,14 @@ def load_pool(path, name, *, colab=False, trusted_writers=None):
     else:
         if not path.is_file():
             raise ValueError(f"Use OWNER/REPO or define pool {name!r} in {path}")
-        pools = json.loads(path.read_text())
+        pools = json.loads(
+            _read_regular_file(
+                path,
+                max_bytes=MAX_CONFIG_BYTES,
+                nofollow=False,
+                label="Pool configuration",
+            )
+        )
         if not isinstance(pools, dict) or name not in pools:
             raise ValueError(
                 f"Unknown pool {name!r} in {path}. You can also pass OWNER/REPO."

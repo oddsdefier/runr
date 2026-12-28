@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,35 @@ def doctor_main(argv):
     )
 
 
+def _verified_install_dir(home):
+    local_dir = home / ".local"
+    lib_dir = local_dir / "lib"
+    base = lib_dir / "runr"
+    for candidate in (local_dir, lib_dir, base):
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symlinked installation path: {candidate}")
+    if not base.exists():
+        return None
+    root = lib_dir.resolve()
+    target = base.resolve()
+    if (
+        not target.is_dir()
+        or target.parent != root
+        or target.stat().st_uid != os.getuid()
+    ):
+        raise ValueError(f"Refusing installation directory outside {root}: {target}")
+    current = target / "current"
+    if not current.is_symlink():
+        raise ValueError(f"Refusing to remove unverified directory: {target}")
+    digest = str(current.readlink())
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError(f"Refusing to remove unverified directory: {target}")
+    marker = target / digest / "runr"
+    if not marker.is_file() or marker.is_symlink():
+        raise ValueError(f"Refusing to remove unverified directory: {target}")
+    return target
+
+
 def uninstall_main(argv):
     argparse.ArgumentParser(
         prog="runr uninstall",
@@ -45,18 +75,19 @@ def uninstall_main(argv):
     home = Path.home()
     bin_dir = home / ".local/bin"
     base = home / ".local/lib/runr"
+    target = _verified_install_dir(home)
     expected = {
         "runr": base / "current/runr",
         "runr-colab": base / "current/colab/colab-runner",
     }
     removed = False
-    for name, target in expected.items():
+    for name, expected_link in expected.items():
         link = bin_dir / name
-        if link.is_symlink() and link.readlink() == target:
+        if link.is_symlink() and link.readlink() == expected_link:
             link.unlink()
             removed = True
-    if base.exists() and not base.is_symlink():
-        shutil.rmtree(base)
+    if target is not None:
+        shutil.rmtree(target)
         removed = True
     if removed:
         print("Removed runr from ~/.local/bin and ~/.local/lib/runr.")

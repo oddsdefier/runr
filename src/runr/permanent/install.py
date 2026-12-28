@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -281,20 +282,65 @@ def read_auth_key(path):
     return key
 
 
-def load_saved_target(base, a):
-    if base.is_symlink() or not base.is_dir():
-        sys.exit(f"No existing installation found at {base}")
-    previous = (base / "target").read_text().split()
+def _read_regular(path, max_bytes=4096):
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            sys.exit(f"Refusing unexpected file: {path}")
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        sys.exit(f"Refusing oversized file: {path}")
+    return raw.decode("utf-8")
+
+
+def _verified_controller_dir(a):
+    home = Path.home()
+    local_dir = home / ".local"
+    share_dir = local_dir / "share"
+    root_raw = share_dir / "runr"
+    for candidate in (local_dir, share_dir, root_raw):
+        if candidate.is_symlink():
+            sys.exit(f"Refusing symlinked controller path: {candidate}")
+    base = root_raw / a.host
+    if base.is_symlink():
+        sys.exit(f"Refusing symlinked controller directory: {base}")
+    if not base.exists():
+        return None, None
+    root = root_raw.resolve()
+    resolved = base.resolve()
+    if (
+        not resolved.is_dir()
+        or resolved.parent != root
+        or resolved.stat().st_uid != os.getuid()
+    ):
+        sys.exit(f"Refusing controller directory outside {root}: {resolved}")
+    marker = resolved / "target"
+    try:
+        previous = _read_regular(marker, max_bytes=4096).split()
+    except OSError:
+        sys.exit(f"Refusing unverified controller directory without target: {resolved}")
     if len(previous) != 3:
-        sys.exit(f"Invalid target marker in {base / 'target'}")
+        sys.exit(f"Invalid target marker in {marker}")
     saved_user, _, saved_host = previous[0].partition("@")
     if saved_host != a.host or previous[2].lower() != a.repo.lower():
-        sys.exit("Existing controller assignment differs from --host or --repo")
+        sys.exit(
+            f"Refusing controller directory whose target differs from --host or --repo: {resolved}"
+        )
+    return resolved, (saved_user, previous[1])
+
+
+def load_saved_target(base, a):
+    resolved, info = _verified_controller_dir(a)
+    if resolved is None:
+        sys.exit(f"No existing installation found at {base}")
+    saved_user, saved_ip = info
     if not a.user_explicit:
         a.user = saved_user
     if a.ip is None:
-        a.ip = previous[1]
-    elif a.ip != previous[1]:
+        a.ip = saved_ip
+    elif a.ip != saved_ip:
         sys.exit("Worker IP differs from existing installation")
     check_ip(a.ip)
     return saved_user
@@ -302,9 +348,12 @@ def load_saved_target(base, a):
 
 def saved_node_id(base):
     supervisor = base / "controller/runner-supervisor.py"
-    if not supervisor.is_file():
+    if not supervisor.exists() or supervisor.is_symlink():
         return None
-    match = re.search(r'p\.get\("ID"\) == "([a-zA-Z0-9_-]+)"', supervisor.read_text())
+    match = re.search(
+        r'p\.get\("ID"\) == "([a-zA-Z0-9_-]+)"',
+        _read_regular(supervisor, max_bytes=65536),
+    )
     return match.group(1) if match else None
 
 
@@ -508,18 +557,29 @@ def upgrade(a):
     if result != "upgraded":
         sys.exit("Unexpected worker upgrade response")
 
-    backup = base.parent / f".{a.host}.prev.{os.getpid()}"
-    with tempfile.TemporaryDirectory(dir=base.parent) as temp:
+    resolved, _ = _verified_controller_dir(a)
+    if resolved is None:
+        sys.exit(f"No existing installation found at {base}")
+    backup = resolved.parent / f".{a.host}.prev.{secrets.token_hex(6)}"
+    if backup.exists() or backup.is_symlink():
+        sys.exit(f"Refusing existing backup path: {backup}")
+    with tempfile.TemporaryDirectory(dir=resolved.parent) as temp:
         for name, content in files.items():
             path = Path(temp) / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        base.rename(backup)
+        resolved.rename(backup)
         try:
-            Path(temp).rename(base)
+            Path(temp).rename(resolved)
         except OSError:
-            backup.rename(base)
+            backup.rename(resolved)
             raise
+    if (
+        backup.is_symlink()
+        or backup.resolve().parent != resolved.parent
+        or backup.stat().st_uid != os.getuid()
+    ):
+        sys.exit(f"Refusing to delete unexpected backup path: {backup}")
     shutil.rmtree(backup)
 
     unitdir = Path.home() / ".config/systemd/user"
@@ -574,6 +634,10 @@ def retire(a):
         print("Offline preview only. Pass --apply to retire controller services.")
         return
 
+    resolved, _ = _verified_controller_dir(a)
+    expected_root = (Path.home() / ".local/share/runr").resolve()
+    expected_base = resolved if resolved is not None else expected_root / a.host
+
     ctl = ["systemctl", "--user"]
     for service in services:
         try:
@@ -581,8 +645,13 @@ def retire(a):
         except subprocess.CalledProcessError:
             pass
     for link in unit_files:
-        if link.is_symlink() and str(link.readlink()).startswith(str(base) + "/"):
-            link.unlink()
+        if link.is_symlink():
+            link_target = (link.parent / link.readlink()).resolve()
+            if (
+                link_target.is_relative_to(expected_base)
+                and link_target != expected_base
+            ):
+                link.unlink()
     command(ctl + ["daemon-reload"])
 
     for repo in sorted(set(a.roles.values())):
@@ -601,9 +670,9 @@ def retire(a):
             f"Deleted {len(removed['deleted'])} offline {prefix}-* runners in {repo}."
         )
 
-    if base.exists() and not base.is_symlink():
-        shutil.rmtree(base)
-        print(f"Removed {base}")
+    if resolved is not None:
+        shutil.rmtree(resolved)
+        print(f"Removed {resolved}")
     print(
         "Controller retired. Once jobs drain, clean /opt/ci-worker and /var/lib/ci-worker on the worker."
     )

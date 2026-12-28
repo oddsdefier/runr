@@ -14,11 +14,45 @@ import ssl
 import subprocess
 import tarfile
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
+
+MAX_RUNNER_ARCHIVE_BYTES = 512 * 1024 * 1024
+
+
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlparse(resolved).scheme != "https":
+            raise ValueError("Refusing non-HTTPS redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_https(url, timeout=60):
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise ValueError("Expected an HTTPS URL")
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.build_opener(
+        _HTTPSOnlyRedirectHandler, urllib.request.HTTPSHandler(context=ctx)
+    )
+    return opener.open(url, timeout=timeout)
 
 
 def decode(ticket):
     data = json.loads(base64.urlsafe_b64decode(ticket))
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("host"), str)
+        or type(data.get("port")) is not int
+        or not (1 <= data["port"] <= 65535)
+        or not isinstance(data.get("cert"), str)
+        or not data["cert"]
+        or not isinstance(data.get("secret"), str)
+        or not data["secret"]
+    ):
+        raise ValueError("Invalid invitation payload")
     if data["host"] != "127.0.0.1" and ipaddress.ip_address(
         data["host"]
     ) not in ipaddress.ip_network("100.64.0.0/10"):
@@ -30,6 +64,8 @@ def receive(ticket, caps):
     data = decode(ticket)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_verify_locations(cadata=data["cert"])
     with (
         socket.create_connection((data["host"], data["port"]), timeout=10) as conn,
@@ -45,6 +81,8 @@ def receive(ticket, caps):
                 if not line:
                     raise ValueError("Invitation rejected or no job available")
                 reply = json.loads(line)
+                if not isinstance(reply, dict):
+                    raise ValueError("Invalid controller reply")
                 if reply.get("ping") is not True:
                     return reply["jit"]
                 tls.sendall(b"1")
@@ -127,8 +165,6 @@ def probe():
 
 
 def prepare(directory):
-    import urllib.request
-
     arch = platform.machine()
     if arch not in DIGESTS:
         raise ValueError(f"Unsupported architecture: {arch}")
@@ -137,10 +173,14 @@ def prepare(directory):
     url = f"https://github.com/actions/runner/releases/download/v{VERSION}/{name}"
     with (
         tempfile.TemporaryFile() as archive,
-        urllib.request.urlopen(url, timeout=60) as source,
+        _open_https(url, timeout=60) as source,
     ):
         digest = hashlib.sha256()
+        total = 0
         for block in iter(lambda: source.read(1024 * 1024), b""):
+            total += len(block)
+            if total > MAX_RUNNER_ARCHIVE_BYTES:
+                raise ValueError("Runner archive exceeds size limit")
             digest.update(block)
             archive.write(block)
         if digest.hexdigest() != expected:

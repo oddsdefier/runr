@@ -5,14 +5,25 @@ import argparse
 import hashlib
 import json
 import re
+import ssl
 import subprocess
 import sys
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PINS_FILE = ROOT / "pins.json"
+MAX_KEY_BYTES = 1024 * 1024
+
+
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlparse(resolved).scheme != "https":
+            raise ValueError("Refusing non-HTTPS redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def load_pins():
@@ -143,8 +154,18 @@ def apply_local(pins):
 
 
 def _fetch_sha256(url):
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        return hashlib.sha256(resp.read()).hexdigest()
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise ValueError("Expected an HTTPS URL")
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.build_opener(
+        _HTTPSOnlyRedirectHandler, urllib.request.HTTPSHandler(context=ctx)
+    )
+    with opener.open(url, timeout=30) as resp:
+        data = resp.read(MAX_KEY_BYTES + 1)
+    if len(data) > MAX_KEY_BYTES:
+        raise ValueError(f"Response exceeded {MAX_KEY_BYTES} bytes: {url}")
+    return hashlib.sha256(data).hexdigest()
 
 
 def check_upstream(pins):

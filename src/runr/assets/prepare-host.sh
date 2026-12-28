@@ -65,7 +65,9 @@ fi
 if [[ $need_docker == 1 ]]; then
   install -d -m 755 /etc/apt/keyrings
   key_pending=/etc/apt/keyrings/ci-docker.asc.pending
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  test ! -L "$key_pending"
+  rm -f -- "$key_pending"
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 \
     "https://download.docker.com/linux/$ID/gpg" -o "$key_pending"
   echo "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570  $key_pending" | sha256sum -c -
   mv "$key_pending" /etc/apt/keyrings/ci-docker.asc

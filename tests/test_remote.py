@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class Remote(unittest.TestCase):
     def setUp(self):
         self.pool = config.load_pool(ROOT / "pools.example.json", "site")
+        self.authorize = Mock()
         self.issue = Mock(return_value="private-ticket")
         self.caps = {
             "arch": "x86_64",
@@ -32,7 +33,15 @@ class Remote(unittest.TestCase):
         return subprocess.CompletedProcess(args, 0, json.dumps(self.caps))
 
     def test_ssh_handoff(self):
-        ssh.run(self.pool, "build", lambda p: 42, self.issue, self.command)
+        ssh.run(
+            self.pool,
+            "build",
+            lambda p: 42,
+            self.issue,
+            self.command,
+            authorize=self.authorize,
+        )
+        self.authorize.assert_called_once_with("alex/site")
         self.issue.assert_called_once()
         self.assertEqual(len(self.calls), 2)
         for args, _ in self.calls:
@@ -50,7 +59,15 @@ class Remote(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, "prepared\n")
             return self.command(args, **kwargs)
 
-        ssh.run(self.pool, "build", lambda p: 42, self.issue, fake_ssh, prepare=True)
+        ssh.run(
+            self.pool,
+            "build",
+            lambda p: 42,
+            self.issue,
+            fake_ssh,
+            prepare=True,
+            authorize=self.authorize,
+        )
         install, probe, launch = self.calls
         self.assertIn("table inet ci_guard", install[1])
         self.assertNotIn("private-ticket", install[1])
@@ -59,14 +76,29 @@ class Remote(unittest.TestCase):
         self.issue.assert_called_once()
 
     def test_no_queue_no_host_access(self):
-        ssh.run(self.pool, "build", lambda p: None, self.issue, self.command)
+        ssh.run(
+            self.pool,
+            "build",
+            lambda p: None,
+            self.issue,
+            self.command,
+            authorize=self.authorize,
+        )
         self.assertFalse(self.calls)
+        self.authorize.assert_not_called()
         self.issue.assert_not_called()
 
     def test_reject_incompatible_host_before_registration(self):
         self.caps["docker"] = False
         with self.assertRaises(ValueError):
-            ssh.run(self.pool, "build", lambda p: 42, self.issue, self.command)
+            ssh.run(
+                self.pool,
+                "build",
+                lambda p: 42,
+                self.issue,
+                self.command,
+                authorize=self.authorize,
+            )
         self.issue.assert_not_called()
 
     def test_reject_wrong_destination(self):
@@ -227,11 +259,19 @@ class Remote(unittest.TestCase):
                 Mock(side_effect=[42, None]),
                 self.issue,
                 self.command,
+                authorize=self.authorize,
             )
         self.issue.assert_not_called()
 
     def test_transferred_worker_starts_docker_and_removes_files(self):
-        ssh.run(self.pool, "build", lambda p: 42, self.issue, self.command)
+        ssh.run(
+            self.pool,
+            "build",
+            lambda p: 42,
+            self.issue,
+            self.command,
+            authorize=self.authorize,
+        )
         args, payload = self.calls[-1]
         payload = json.dumps(dict(json.loads(payload), controller="different-host"))
         code = shlex.split(args[-1])[-1]
@@ -277,11 +317,25 @@ class Remote(unittest.TestCase):
             raise subprocess.CalledProcessError(1, args)
 
         with self.assertRaises(subprocess.CalledProcessError):
-            ssh.run(self.pool, "build", lambda p: 42, self.issue, fail)
+            ssh.run(
+                self.pool,
+                "build",
+                lambda p: 42,
+                self.issue,
+                fail,
+                authorize=self.authorize,
+            )
         self.issue.assert_not_called()
 
     def test_preflight_rejects_controller_even_through_an_alias(self):
-        ssh.run(self.pool, "alias", lambda p: 42, self.issue, self.command)
+        ssh.run(
+            self.pool,
+            "alias",
+            lambda p: 42,
+            self.issue,
+            self.command,
+            authorize=self.authorize,
+        )
         args, payload = self.calls[0]
         with (
             patch("sys.stdin", io.StringIO(payload)),
@@ -316,7 +370,14 @@ class Remote(unittest.TestCase):
             github, "delete_runner", side_effect=lambda r, i: deleted.append((r, i))
         ):
             with self.assertRaises(subprocess.CalledProcessError):
-                ssh.run(self.pool, "build", lambda p: 42, issue, fake_ssh)
+                ssh.run(
+                    self.pool,
+                    "build",
+                    lambda p: 42,
+                    issue,
+                    fake_ssh,
+                    authorize=self.authorize,
+                )
         self.assertEqual(deleted, [("alex/site", 987)])
 
     def test_ipv6_ssh_target_accepted_and_loopback_rejected(self):
@@ -339,7 +400,14 @@ class Remote(unittest.TestCase):
                 )
             )
             pool = config.load_pool(pools, "go")
-            ssh.run(pool, "build", lambda p: 42, self.issue, self.command)
+            ssh.run(
+                pool,
+                "build",
+                lambda p: 42,
+                self.issue,
+                self.command,
+                authorize=self.authorize,
+            )
             payload = json.loads(self.calls[-1][1])
             expected_key = f"custom-{pool['dockerfile_hash']}"
             self.assertIn(f"images/{expected_key}.Dockerfile", payload["files"])

@@ -70,13 +70,24 @@ def main(argv):
             return run(pool, auth=detect_auth(args.auth), gpu=args.gpu)
         if args.output.resolve().is_relative_to(config.checkout_root()):
             parser.error("Keep private registrations outside the runr directory")
-        with args.output.open("x") as out:
-            os.fchmod(out.fileno(), 0o600)
-            print("Waiting up to ten minutes for a matching queued job.", flush=True)
-            source = (PACKAGE_ROOT / "worker.py").read_text()
-            json.dump(
-                {"pool": pool, "worker": source, "jit": github.dispatch(pool)}, out
-            )
+        created = False
+        registered = []
+        try:
+            with args.output.open("x") as out:
+                created = True
+                os.fchmod(out.fileno(), 0o600)
+                print(
+                    "Waiting up to ten minutes for a matching queued job.", flush=True
+                )
+                source = (PACKAGE_ROOT / "worker.py").read_text()
+                jit = github.dispatch(pool, on_registered=registered.append)
+                json.dump({"pool": pool, "worker": source, "jit": jit}, out)
+        except BaseException:
+            if registered:
+                github.delete_runner(pool["repo"], registered[0])
+            if created:
+                args.output.unlink(missing_ok=True)
+            raise
         print(f"Private handoff ready at {args.output}", flush=True)
 
 
@@ -213,6 +224,23 @@ def _step_name(error):
     return type(error).__name__
 
 
+_SECRET_PATTERNS = re.compile(
+    r"(?i)(?:"
+    r"Bearer\s+[A-Za-z0-9._~+/=-]+"
+    r"|ya29\.[A-Za-z0-9._-]+"
+    r"|gh[pousr]_[A-Za-z0-9_]+"
+    r"|github_pat_[A-Za-z0-9_]+"
+    r"|tskey-[A-Za-z0-9_-]+"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|ACTIONS_RUNNER_INPUT_JITCONFIG=\S+"
+    r")"
+)
+
+
+def _sanitize_detail(text):
+    return _SECRET_PATTERNS.sub("[redacted]", text)[:200]
+
+
 def main_entry(argv=None):
     os.umask(0o077)
     sys.dont_write_bytecode = True
@@ -229,7 +257,7 @@ def main_entry(argv=None):
                 line.strip() for line in str(error.stderr).splitlines() if line.strip()
             ]
             if lines:
-                detail = f" ({lines[-1][:200]})"
+                detail = f" ({_sanitize_detail(lines[-1])})"
         sys.exit(
             f"Colab stopped ({step}){detail}. Check colab usage, queue, access and active runtimes."
         )

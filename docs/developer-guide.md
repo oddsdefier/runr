@@ -93,6 +93,7 @@ sequenceDiagram
         C-->>U: Print runs-on selector and stop
     else Job found
         G-->>C: Job ID
+        C->>G: authorize (verify repo trust before touching host)
         opt --setup passed
             C->>H: prepare-host.sh + guard.nft on stdin
             H->>H: Refuse controller, permanent host, or existing containers
@@ -119,7 +120,7 @@ sequenceDiagram
 
 Three ordering details matter when editing [`src/runr/ssh.py`](../src/runr/ssh.py):
 
-- Host prep and image build happen before `dispatch`, so a broken build never leaves an unused registration on GitHub (`test_image_failure_leaves_no_registration` enforces this). An untrusted repo can trigger host setup, but `authorize` runs inside `dispatch` before any registration is created.
+- `authorize` runs right after a queued job is found, before host prep or image build, and runs again inside `dispatch` before registration. Host prep and image build still happen before `dispatch`, so a broken build never leaves an unused registration on GitHub (`test_image_failure_leaves_no_registration` enforces this).
 - `ssh.run` catches `BaseException`, so Ctrl+C triggers best-effort `delete_runner`. If the network drops first, `runr cleanup` cleans up later.
 - `ssh_command` enforces `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `ClearAllForwardings=yes`, with agent and X11 forwarding disabled. `worker.join` runs containers with `--rm`, `--init`, `--pull=never`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=768`, `--user=runner`, and `--memory-swap` pinned to `--memory`.
 
@@ -222,7 +223,7 @@ sequenceDiagram
 
 Gotchas in these two flows:
 
-- Invite tickets are Base64 JSON (not encrypted) and cannot carry custom Dockerfiles. If the final TLS send fails after registration, `invite.py` does not delete the runner; use `runr cleanup`.
+- Invite tickets are Base64 JSON (not encrypted) and cannot carry custom Dockerfiles. If the final TLS send fails after registration, `invite.py` attempts to delete the runner on GitHub (use `runr cleanup` if the controller also lost GitHub access).
 - Colab checks trust and compute balance before calling `colab new`. If `colab new` fails cleanly, `finally` skips `colab stop` so it never hides the real error; if `colab new` times out (180s), `finally` attempts `colab stop` anyway in case Google already booted the VM.
 - `worker.launch` drops to UID/GID `65534` only when started as root (normal on Colab). On failures before `launch`, `colab.run` deletes the GitHub registration; once `launch` starts, it leaves the registration alone so it cannot kill a running job.
 

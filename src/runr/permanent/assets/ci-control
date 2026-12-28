@@ -3,6 +3,8 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 cd /opt/ci-worker
 role=${1:-}
+action=${2:-}
+[[ ($# -eq 2 && "$action" != start) || ($# -eq 3 && "$action" == start) ]] || exit 2
 case "$role" in
   general) cleanup=general.conf ;;
   browser) test -f browser.yaml; cleanup=browser.conf ;;

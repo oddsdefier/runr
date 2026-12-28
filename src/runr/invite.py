@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import inspect
 import ipaddress
 import json
 import os
@@ -14,6 +15,8 @@ import time
 from pathlib import Path
 
 from runr import config, github, lock, worker
+
+MAX_FAILED_ATTEMPTS = 20
 
 
 class Invite:
@@ -34,7 +37,9 @@ class Invite:
         self.used = True
 
 
-def offer(address, pool, publish, assign, ttl=600):
+def offer(
+    address, pool, publish, assign, ttl=600, *, delete_runner=github.delete_runner
+):
     """Issue one invitation on a private interface and close the listener after acceptance."""
     if pool.get("image") == "custom":
         raise ValueError("Custom Dockerfiles are supported in SSH mode only")
@@ -73,6 +78,10 @@ def offer(address, pool, publish, assign, ttl=600):
         )
         context.load_cert_chain(pem, key)
         cert = pem.read_text()
+    assign_params = inspect.signature(assign).parameters
+    accepts_registered = "on_registered" in assign_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in assign_params.values()
+    )
     with socket.socket() as server:
         server.bind((address, 0))
         server.listen(3)
@@ -85,18 +94,26 @@ def offer(address, pool, publish, assign, ttl=600):
             "pool": pool,
         }
         publish(base64.urlsafe_b64encode(json.dumps(message).encode()).decode())
+        failed_attempts = 0
         while not invite.used:
             left = invite.expires - time.monotonic()
             if left <= 0:
                 raise TimeoutError("Invitation expired")
             server.settimeout(left)
             conn, _ = server.accept()
+            registered = []
             try:
                 with conn:
                     conn.settimeout(8)
                     with context.wrap_socket(conn, server_side=True) as tls:
                         with tls.makefile("rb") as reader:
                             req = json.loads(reader.readline(4096))
+                        if (
+                            not isinstance(req, dict)
+                            or not isinstance(req.get("secret"), str)
+                            or not isinstance(req.get("caps"), dict)
+                        ):
+                            raise ValueError("Invalid invitation payload")
                         invite.claim(req["secret"], req["caps"], time.monotonic())
                         server.close()
 
@@ -104,11 +121,25 @@ def offer(address, pool, publish, assign, ttl=600):
                             tls.sendall(b'{"ping":true}\n')
                             return tls.recv(1) == b"1"
 
-                        jit = assign(pool, alive=alive)
+                        if accepts_registered:
+                            jit = assign(
+                                pool,
+                                alive=alive,
+                                on_registered=registered.append,
+                            )
+                        else:
+                            jit = assign(pool, alive=alive)
                         tls.sendall(json.dumps({"jit": jit}).encode() + b"\n")
-            except (ValueError, OSError, TypeError, KeyError):
-                if invite.used:
+            except BaseException as error:
+                if registered:
+                    delete_runner(pool["repo"], registered[0])
+                if invite.used or not isinstance(
+                    error, (ValueError, OSError, TypeError, KeyError)
+                ):
                     raise
+                failed_attempts += 1
+                if failed_attempts >= MAX_FAILED_ATTEMPTS:
+                    raise ValueError("Too many failed invitation attempts") from None
 
 
 def main(argv):

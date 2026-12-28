@@ -8,7 +8,7 @@ services:
       driver: journald
     entrypoint: ['/bin/bash', '-ec']
     command:
-      - 'mkfifo /tmp/registration && read -r -t 120 ACTIONS_RUNNER_INPUT_JITCONFIG <> /tmp/registration && export ACTIONS_RUNNER_INPUT_JITCONFIG && exec ./bin/Runner.Listener run'
+      - 'mkfifo /tmp/registration && read -r -t 120 ACTIONS_RUNNER_INPUT_JITCONFIG <> /tmp/registration && rm -f /tmp/registration && export ACTIONS_RUNNER_INPUT_JITCONFIG && exec ./bin/Runner.Listener run'
     labels:
       runr.registration: ${REGISTRATION:-pending}
     cap_drop: [ALL]

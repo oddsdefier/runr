@@ -13,22 +13,34 @@ install_runr() {
     fi
     python3 -I -c 'import sys; sys.version_info >= (3, 12) or sys.exit("runr needs Python 3.12 or later")'
 
+    if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
+        echo "HOME must be an absolute path" >&2
+        return 1
+    fi
     local repo="${RUNR_REPO:-oddsdefier/runr}"
+    if [[ ! $repo =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$ || "$repo" == *".."* ]]; then
+        echo "Invalid RUNR_REPO: $repo" >&2
+        return 1
+    fi
     local version="${RUNR_VERSION:-}"
     local bin="$HOME/.local/bin" base="$HOME/.local/lib/runr"
+    if [[ -L "$HOME/.local" || -L "$HOME/.local/lib" || -L "$base" ]]; then
+        echo "Refusing symlinked installation directory under $HOME/.local" >&2
+        return 1
+    fi
     mkdir -p "$bin" "$base"
 
     local -A commands=([runr]=runr [runr-colab]=colab/colab-runner)
     local name
     for name in "${!commands[@]}"; do
         if [[ -e "$bin/$name" || -L "$bin/$name" ]]; then
-            if [[ $(readlink "$bin/$name") != "$base/current/${commands[$name]}" ]]; then
+            if [[ "$(readlink "$bin/$name" || true)" != "$base/current/${commands[$name]}" ]]; then
                 echo "Refusing to replace $bin/$name" >&2
                 return 1
             fi
         fi
     done
-    if [[ -e "$base/current" || -L "$base/current" ]] && [[ ! $(readlink "$base/current") =~ ^[0-9a-f]{64}$ ]]; then
+    if [[ -e "$base/current" || -L "$base/current" ]] && [[ ! "$(readlink "$base/current" || true)" =~ ^[0-9a-f]{64}$ ]]; then
         echo "Refusing to replace $base/current" >&2
         return 1
     fi
@@ -63,13 +75,21 @@ install_runr() {
         checksum_url="https://github.com/$repo/releases/download/${version}/checksums.txt"
     fi
 
-    curl "${curl_flags[@]}" "$archive_url" > "$stage/$archive_name"
+    curl "${curl_flags[@]}" --max-filesize 26214400 "$archive_url" > "$stage/$archive_name"
+    if (( $(wc -c < "$stage/$archive_name") > 26214400 )); then
+        echo "Archive exceeds 25 MiB safety limit" >&2
+        return 1
+    fi
     local digest
     digest=$(sha256sum < "$stage/$archive_name")
     digest=${digest%% *}
 
     if [[ -n "$checksum_url" ]]; then
-        curl "${curl_flags[@]}" "$checksum_url" > "$stage/checksums.txt"
+        curl "${curl_flags[@]}" --max-filesize 65536 "$checksum_url" > "$stage/checksums.txt"
+        if (( $(wc -c < "$stage/checksums.txt") > 65536 )); then
+            echo "checksums.txt exceeds 64 KiB safety limit" >&2
+            return 1
+        fi
         local expected
         expected=$(awk -v f="$archive_name" '$2 == f || $2 == "*" f { print $1; exit }' "$stage/checksums.txt")
         if [[ ! $expected =~ ^[0-9a-f]{64}$ ]]; then
@@ -81,6 +101,25 @@ install_runr() {
             return 1
         fi
     fi
+
+    python3 -I - "$stage/$archive_name" <<'PY'
+import pathlib, sys, tarfile
+total = 0
+count = 0
+with tarfile.open(sys.argv[1], "r:gz") as bundle:
+    for member in bundle.getmembers():
+        count += 1
+        if count > 500:
+            sys.exit("Invalid runr archive: too many entries")
+        if not (member.isreg() or member.isdir()):
+            sys.exit(f"Invalid runr archive: disallowed entry type for {member.name}")
+        path = pathlib.PurePosixPath(member.name)
+        if path.is_absolute() or ".." in path.parts:
+            sys.exit(f"Invalid runr archive: unsafe path {member.name}")
+        total += member.size
+        if total > 64 * 1024 * 1024:
+            sys.exit("Invalid runr archive: uncompressed size exceeds limit")
+PY
 
     mkdir "$stage/source"
     tar -xzf "$stage/$archive_name" --strip-components=1 --no-same-owner --no-same-permissions -C "$stage/source"
@@ -114,11 +153,14 @@ install_runr() {
         fi
     done
 
-    local entry old
+    local base_real entry old
+    base_real=$(realpath "$base")
     for entry in "$base"/*; do
         old=${entry##*/}
-        if [[ $old =~ ^[0-9a-f]{64}$ && "$old" != "$digest" && -d "$entry" && ! -L "$entry" ]]; then
-            rm -rf -- "$entry"
+        if [[ $old =~ ^[0-9a-f]{64}$ && "$old" != "$digest" && -d "$entry" && ! -L "$entry" && -f "$entry/runr" && ! -L "$entry/runr" ]]; then
+            if [[ "$(dirname "$(realpath "$entry")")" == "$base_real" ]]; then
+                rm -rf -- "$entry"
+            fi
         fi
     done
 

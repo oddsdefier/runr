@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
 exec 8>/run/ci-image-refresh.lock
 flock -n 8
