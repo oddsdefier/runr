@@ -127,10 +127,18 @@ PY
         echo "Invalid runr archive: unexpected symbolic link" >&2
         return 1
     fi
+    local -a fleet_files=()
+    if grep -q 'runr.fleet' "$stage/source/src/runr/cli.py"; then
+        fleet_files=(
+            src/runr/fleet/{__init__,auth,cli,config,deploy,health,models,protocols,provider,reconciler,scheduler,state,webhook}.py
+            src/runr/fleet/providers/{__init__,boat,github_hosted,ssh}.py
+        )
+    fi
     for name in \
         runr \
         colab/colab-runner \
         src/runr/{__init__,cli,colab,config,github,invite,lock,ssh,trust,worker}.py \
+        "${fleet_files[@]}" \
         src/runr/assets/{guard.nft,prepare-host.sh} \
         src/runr/assets/images/{general,browser}.Dockerfile \
         src/runr/permanent/{__init__,access,install,render}.py \

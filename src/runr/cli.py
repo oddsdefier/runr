@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from runr import __version__, config, github, invite, ssh, worker
+from runr.fleet.models import FleetError
 from runr.permanent import install as permanent_install
 
 
@@ -26,6 +27,7 @@ def doctor_main(argv):
         ("tailscale", "needed for permanent and invite modes"),
         ("openssl", "needed for Tailscale invite mode"),
         ("colab", "optional, needed for Google Colab"),
+        ("boat", "optional, needed for Boat.dev fleet members"),
         ("docker", "optional on controller"),
     ]
     for tool, note in checks:
@@ -105,6 +107,7 @@ def main(argv):
   runr workflow OWNER/REPO                 Print a test workflow
   runr setup TARGET [--pool OWNER/REPO]    Preview SSH setup. Add --apply to install.
   runr remote OWNER/REPO TARGET [--setup]  Run one queued job. Add --setup for a fresh host.
+  runr fleet COMMAND                       Operate a multi-provider runner fleet (Boat, SSH, native)
   runr permanent --host NAME --repo OWNER/REPO
                                            Preview, install, upgrade or retire an always-on server
   runr offer OWNER/REPO --output FILE      Invite a worker over Tailscale
@@ -130,6 +133,10 @@ Run runr COMMAND --help for options.""")
         worker.main(argv)
         return
 
+    if action == "fleet":
+        from runr.fleet.cli import main as fleet_main
+
+        return fleet_main(args)
     commands = {
         "workflow": config.workflow_main,
         "setup": ssh.setup_main,
@@ -151,7 +158,13 @@ def main_entry(argv=None):
     args = sys.argv[1:] if argv is None else argv
     try:
         main(args)
-    except (ValueError, FileNotFoundError, FileExistsError, TimeoutError) as error:
+    except (
+        FleetError,
+        ValueError,
+        FileNotFoundError,
+        FileExistsError,
+        TimeoutError,
+    ) as error:
         sys.exit(str(error))
     except (KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         cmd = args[0] if args else "runr"

@@ -62,7 +62,7 @@ def _recipe_source(pool, profile):
     return (ASSETS / "images" / f"{profile}.Dockerfile").read_text()
 
 
-def send_worker(ssh, pools, command, jit=None):
+def send_worker(ssh, pools, command, jit=None, *, container_name=None, timeout=None):
     files = {"worker.py": (PACKAGE_ROOT / "worker.py").read_text()}
     for pool in pools:
         profile = worker.validate_pool(pool)
@@ -72,14 +72,26 @@ def send_worker(ssh, pools, command, jit=None):
     wire_pools = [_sanitize_pool(pool) for pool in pools]
     data = {"files": files, "pools": wire_pools, "controller": controller_id()}
     if jit is not None:
-        data["ticket"] = {"pool": wire_pools[0], "jit": jit}
+        ticket = {"pool": wire_pools[0], "jit": jit}
+        if container_name is not None:
+            ticket["container_name"] = container_name
+            if timeout is not None:
+                ticket["timeout_seconds"] = int(timeout)
+        data["ticket"] = ticket
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (3600 if jit is not None else (1800 if pools else 45))
+    )
     return command(
         [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
         input=json.dumps(data),
         text=True,
         check=True,
-        stdout=subprocess.PIPE if jit is None else None,
-        timeout=3600 if jit is not None else (1800 if pools else 45),
+        stdout=sys.stderr
+        if container_name
+        else (subprocess.PIPE if jit is None else None),
+        timeout=effective_timeout,
     )
 
 
@@ -128,31 +140,36 @@ def validate_target(target):
         raise ValueError("Refusing protected host or restricted ciworker account")
 
 
-def ssh_command(target):
-    return [
-        "ssh",
-        "-T",
-        "-a",
-        "-x",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ConnectTimeout=12",
-        "-o",
-        "ServerAliveInterval=30",
-        "-o",
-        "ServerAliveCountMax=3",
-        "--",
-        target,
-    ]
+def ssh_command(target, *, config_file=None):
+    cmd = ["ssh"]
+    if config_file is not None:
+        cmd.extend(["-F", str(config_file)])
+    cmd.extend(
+        [
+            "-T",
+            "-a",
+            "-x",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ConnectTimeout=12",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            target,
+        ]
+    )
+    return cmd
 
 
 def pool_projects(pools):

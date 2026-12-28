@@ -114,6 +114,33 @@ def _free_gib(path):
             target = target.parent
 
 
+def _ci_guard_active():
+    env = dict(os.environ)
+    path = env.get("PATH", "/usr/bin:/bin")
+    for extra in ("/usr/sbin", "/sbin"):
+        if extra not in path.split(":"):
+            path = f"{path}:{extra}"
+    env["PATH"] = path
+    cmd = ["nft", "list", "table", "inet", "ci_guard"]
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n", *cmd]
+    try:
+        rules = subprocess.check_output(
+            cmd, stderr=subprocess.DEVNULL, text=True, timeout=6, env=env
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    required = (
+        "chain input",
+        "chain forward",
+        "chain container_egress",
+        "jump container_egress",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+    )
+    return all(token in rules for token in required)
+
+
 def probe():
     def works(command):
         try:
@@ -160,6 +187,7 @@ def probe():
         "disk_gib": _free_gib(disk_path),
         "gpu": works(["nvidia-smi", "-L"]),
         "docker": has_docker,
+        "ci_guard": _ci_guard_active(),
         "arch": platform.machine() if platform.system() == "Linux" else "unsupported",
     }
 
@@ -336,32 +364,55 @@ def _find_recipe(profile):
 
 def prepare_image(profile, run=subprocess.run):
     image = image_tag(profile)
+    recipe = None
+    expected_hash = None
     try:
-        run(
-            ["docker", "image", "inspect", image],
+        recipe = _find_recipe(profile)
+        expected_hash = hashlib.sha256(recipe.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        recipe = None
+    needs_build = False
+    try:
+        inspected = run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                image,
+                "--format",
+                '{{index .Config.Labels "runr.recipe_sha256"}}',
+            ],
             check=True,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
         )
+        out = getattr(inspected, "stdout", None)
+        if expected_hash is not None and isinstance(out, str):
+            if out.strip() != expected_hash:
+                needs_build = True
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
-        recipe = _find_recipe(profile)
+        needs_build = True
+    if needs_build:
+        if recipe is None:
+            recipe = _find_recipe(profile)
+            expected_hash = hashlib.sha256(recipe.read_bytes()).hexdigest()
         with tempfile.TemporaryDirectory() as context:
             shutil.copyfile(recipe, Path(context) / "Dockerfile")
-            run(
-                [
-                    "docker",
-                    "build",
-                    "--build-arg",
-                    f"RUNNER_VERSION={VERSION}",
-                    "-t",
-                    image,
-                    context,
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )
+            cmd = [
+                "docker",
+                "build",
+                "--build-arg",
+                f"RUNNER_VERSION={VERSION}",
+                "--label",
+                f"runr.recipe_sha256={expected_hash}",
+                "-t",
+                image,
+                context,
+            ]
+            run(cmd, check=True, stdout=subprocess.DEVNULL)
     return image
 
 
@@ -398,6 +449,13 @@ def join(ticket, caps, mode, run=subprocess.run):
             "--workdir=/home/runner",
             "--entrypoint=/bin/bash",
         ]
+        cname = data.get("container_name")
+        if cname is not None:
+            if not isinstance(cname, str) or not re.fullmatch(
+                r"runr-[0-9a-f]{12,32}", cname
+            ):
+                raise ValueError("Invalid container name")
+            cmd.extend(["--name", cname, "--label", "runr.managed=1"])
         if pool["gpu"]:
             cmd.extend(["--gpus", "all"])
         cmd.extend(
@@ -407,7 +465,29 @@ def join(ticket, caps, mode, run=subprocess.run):
                 "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; exec ./bin/Runner.Listener run",
             ]
         )
-        run(cmd, input=registration() + "\n", text=True, check=True)
+        timeout_seconds = data.get("timeout_seconds")
+        if timeout_seconds is not None and (
+            type(timeout_seconds) is not int or timeout_seconds < 1
+        ):
+            raise ValueError("Invalid timeout_seconds")
+        run_kwargs = {"input": registration() + "\n", "text": True, "check": True}
+        if timeout_seconds is not None:
+            run_kwargs["timeout"] = timeout_seconds
+        try:
+            run(cmd, **run_kwargs)
+        except subprocess.TimeoutExpired:
+            if cname is not None:
+                try:
+                    run(
+                        ["docker", "rm", "-f", cname],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=20,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            raise
     elif mode == "native":
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             directory = Path(tmp)

@@ -4,48 +4,111 @@ import argparse
 import json
 import secrets
 import subprocess
+import sys
 import time
 
 from runr import config, trust
 
 
 def pages(path):
-    return json.loads(
-        subprocess.check_output(
-            ["gh", "api", "--paginate", "--slurp", path + "&per_page=100"], timeout=20
+    res = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", path + "&per_page=100"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    return json.loads(res.stdout)
+
+
+def _pool_actors(pool):
+    return (
+        {w.lower() for w in pool["trusted_writers"]}
+        if pool.get("trusted_writers")
+        else {pool["repo"].split("/")[0].lower()}
+    )
+
+
+def _trusted_run(run, repo_lower, actors):
+    return (
+        (run.get("repository") or {}).get("private") is True
+        and ((run.get("head_repository") or {}).get("full_name") or "").lower()
+        == repo_lower
+        and all(
+            ((run.get(k) or {}).get("login") or "").lower() in actors
+            for k in ("actor", "triggering_actor")
         )
     )
 
 
-def pending(pool, read=pages):
+def queued_jobs_by_pool(pools, read=pages):
+    """Fetch runs and jobs once for a shared repository and match every pool."""
+    if not pools:
+        return {}
+    repo = pools[0]["repo"]
+    repo_lower = repo.lower()
+    if any(p["repo"].lower() != repo_lower for p in pools):
+        raise ValueError("queued_jobs_by_pool requires pools from one repository")
+    pool_specs = [
+        (
+            pool["label"],
+            _pool_actors(pool),
+            {v.lower() for v in config.labels(pool)},
+        )
+        for pool in pools
+    ]
+    all_actors = set().union(*(actors for _, actors, _ in pool_specs))
+    base = f"repos/{repo}/actions/runs"
+    runs = []
+    for status in ("queued", "in_progress"):
+        for page in read(f"{base}?status={status}"):
+            for run in page["workflow_runs"]:
+                if _trusted_run(run, repo_lower, all_actors):
+                    runs.append(run)
+    runs.sort(key=lambda r: int(r["id"]))
+    found = {label: [] for label, _, _ in pool_specs}
+    seen = {label: set() for label, _, _ in pool_specs}
+    for run in runs:
+        matching_specs = [
+            (label, required)
+            for label, actors, required in pool_specs
+            if _trusted_run(run, repo_lower, actors)
+        ]
+        if not matching_specs:
+            continue
+        matched_by_label = {label: [] for label, _ in matching_specs}
+        for jobs in read(f"{base}/{int(run['id'])}/jobs?filter=latest"):
+            for job in jobs["jobs"]:
+                if job["status"] != "queued":
+                    continue
+                job_labels = {v.lower() for v in job["labels"]}
+                for label, required in matching_specs:
+                    if job_labels == required:
+                        matched_by_label[label].append(int(job["id"]))
+        for label, matched in matched_by_label.items():
+            for job_id in sorted(matched):
+                if job_id not in seen[label]:
+                    seen[label].add(job_id)
+                    found[label].append(job_id)
+    return found
+
+
+def queued_jobs(pool, read=pages, *, limit=None):
     repo = pool["repo"]
     repo_lower = repo.lower()
-    actors = (
-        {w.lower() for w in pool["trusted_writers"]}
-        if pool.get("trusted_writers")
-        else {repo.split("/")[0].lower()}
-    )
+    actors = _pool_actors(pool)
     base = f"repos/{repo}/actions/runs"
     required = {v.lower() for v in config.labels(pool)}
     runs = []
     for status in ("queued", "in_progress"):
         for page in read(f"{base}?status={status}"):
             for run in page["workflow_runs"]:
-                if not (
-                    (run.get("repository") or {}).get("private") is True
-                    and (
-                        (run.get("head_repository") or {}).get("full_name") or ""
-                    ).lower()
-                    == repo_lower
-                    and all(
-                        ((run.get(k) or {}).get("login") or "").lower() in actors
-                        for k in ("actor", "triggering_actor")
-                    )
-                ):
-                    continue
-                runs.append(run)
+                if _trusted_run(run, repo_lower, actors):
+                    runs.append(run)
     # Check oldest runs first so newly queued jobs never shadow an older queued job.
     runs.sort(key=lambda r: int(r["id"]))
+    found = []
+    seen = set()
     for run in runs:
         matched = []
         for jobs in read(f"{base}/{int(run['id'])}/jobs?filter=latest"):
@@ -55,9 +118,91 @@ def pending(pool, read=pages):
                     and {v.lower() for v in job["labels"]} == required
                 ):
                     matched.append(int(job["id"]))
-        if matched:
-            return min(matched)
-    return None
+        for job_id in sorted(matched):
+            if job_id not in seen:
+                seen.add(job_id)
+                found.append(job_id)
+                if limit is not None and len(found) >= limit:
+                    return found
+    return found
+
+
+def pending(pool, read=pages):
+    jobs = queued_jobs(pool, read=read, limit=1)
+    return jobs[0] if jobs else None
+
+
+def list_repo_jobs(repo, read=pages, *, statuses=("queued", "in_progress")):
+    base = f"repos/{repo}/actions/runs"
+    runs = []
+    for status in statuses:
+        for page in read(f"{base}?status={status}"):
+            for run in page.get("workflow_runs", []):
+                runs.append(run)
+    runs.sort(key=lambda r: int(r["id"]))
+    results = []
+    seen = set()
+    for run in runs:
+        run_id = int(run["id"])
+        for page in read(f"{base}/{run_id}/jobs?filter=latest"):
+            for job in page.get("jobs", []):
+                job_id = int(job["id"])
+                if job_id in seen or job.get("status") not in statuses:
+                    continue
+                seen.add(job_id)
+                results.append(
+                    {
+                        "id": job_id,
+                        "run_id": run_id,
+                        "name": job.get("name", ""),
+                        "status": job.get("status", ""),
+                        "labels": list(job.get("labels", [])),
+                        "created_at": job.get("created_at"),
+                        "started_at": job.get("started_at"),
+                        "runner_id": job.get("runner_id"),
+                        "runner_name": job.get("runner_name"),
+                    }
+                )
+    return results
+
+
+def rate_limit(gh=subprocess.check_output):
+    raw = gh(["gh", "api", "rate_limit"], text=True, timeout=15)
+    data = json.loads(raw)
+    core = (data.get("resources") or {}).get("core") or data.get("rate") or {}
+    limit = int(core.get("limit") or 0)
+    remaining = int(core.get("remaining") or 0)
+    used = int(core.get("used") or max(0, limit - remaining))
+    reset = int(core.get("reset") or 0)
+    pct = round((remaining / limit) * 100.0, 2) if limit > 0 else 0.0
+    return {
+        "limit": limit,
+        "remaining": remaining,
+        "used": used,
+        "reset": reset,
+        "remaining_pct": pct,
+    }
+
+
+def get_job(repo, job_id, gh=subprocess.check_output):
+    raw = gh(
+        ["gh", "api", f"repos/{repo}/actions/jobs/{int(job_id)}"],
+        text=True,
+        timeout=18,
+    )
+    job = json.loads(raw)
+    if not isinstance(job, dict):
+        return None
+    return {
+        "id": int(job.get("id", job_id)),
+        "status": job.get("status", ""),
+        "conclusion": job.get("conclusion"),
+        "runner_id": job.get("runner_id"),
+        "runner_name": job.get("runner_name"),
+        "created_at": job.get("created_at"),
+        "started_at": job.get("started_at"),
+        "completed_at": job.get("completed_at"),
+    }
 
 
 def list_runners(repo, gh=subprocess.check_output):
@@ -130,7 +275,14 @@ def dispatch(
     *,
     expected_job=None,
     on_registered=None,
+    runner_name=None,
 ):
+    if runner_name is not None and (
+        not isinstance(runner_name, str)
+        or not runner_name.startswith("runr-")
+        or any(c.isspace() for c in runner_name)
+    ):
+        raise ValueError("Invalid runner name")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline and alive():
         job = queue(pool) if expected_job is None else expected_job
@@ -149,7 +301,11 @@ def dispatch(
             continue
         if not alive() or time.monotonic() >= deadline:
             break
-        name = f"runr-{config.labels(pool)[-1]}-{secrets.token_hex(6)}"
+        name = (
+            runner_name
+            if runner_name
+            else f"runr-{config.labels(pool)[-1]}-{secrets.token_hex(6)}"
+        )
         request = {
             "name": name,
             "runner_group_id": 1,
@@ -178,6 +334,7 @@ def dispatch(
             on_registered(runner_id)
         print(
             f"Created {name} (runner {runner_id}) after finding queued job {job}.",
+            file=sys.stderr,
             flush=True,
         )
         return jit

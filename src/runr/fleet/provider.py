@@ -1,0 +1,470 @@
+"""Deep Provider interface, retry helper, and shared SSH+Docker execution primitives."""
+
+from __future__ import annotations
+
+import random
+import re
+import shlex
+import subprocess
+import time
+from abc import ABC
+from collections.abc import Callable
+from typing import Any
+
+from runr import ssh
+from runr.fleet.models import (
+    AccessHandle,
+    AuthError,
+    FleetError,
+    HealthReport,
+    JobOutcome,
+    JobStatus,
+    MemberMode,
+    MemberSpec,
+    NativeReport,
+    PermanentError,
+    ProviderConfig,
+    ProvisionResult,
+    QuotaSnapshot,
+    RateLimitError,
+    StartResult,
+    StopResult,
+    TransientError,
+    redact,
+)
+
+CONTAINER_NAME_RE = re.compile(r"^runr-[0-9a-f]{12,32}$")
+
+
+def retry_transient[T](
+    fn: Callable[[], T],
+    *,
+    attempts: int = 3,
+    base_delay: float = 1.0,
+    max_delay: float = 30.0,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[float, float], float] = random.uniform,
+) -> T:
+    """Retry temporary failures. Let the scheduler handle provider cooldowns."""
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            return fn()
+        except FleetError as err:
+            last_error = err
+            if (
+                isinstance(err, RateLimitError)
+                or not err.retryable
+                or attempt >= attempts
+            ):
+                raise
+            delay = (
+                err.retry_after
+                if err.retry_after is not None
+                else min(max_delay, base_delay * (2 ** (attempt - 1)))
+            )
+            delay = min(
+                max_delay, max(0.0, delay + jitter(0.0, min(1.0, delay * 0.25)))
+            )
+            sleep(delay)
+    assert last_error is not None
+    raise last_error
+
+
+def classify_ssh_failure(
+    error: subprocess.SubprocessError,
+) -> FleetError:
+    if isinstance(error, subprocess.TimeoutExpired):
+        return TransientError(f"SSH command timed out after {error.timeout}s")
+    if isinstance(error, subprocess.CalledProcessError):
+        stderr = redact(str(error.stderr or ""), max_len=240)
+        lower = stderr.lower()
+        if any(
+            marker in lower
+            for marker in (
+                "permission denied",
+                "publickey",
+                "authentication failed",
+                "too many authentication failures",
+                "unprotected private key",
+                "bad permissions",
+            )
+        ):
+            return AuthError(
+                f"SSH authentication failed: {stderr or 'permission denied'}"
+            )
+        if any(
+            marker in lower
+            for marker in (
+                "host key verification failed",
+                "remote host identification has changed",
+                "no hostkey alg",
+            )
+        ):
+            return AuthError(f"SSH host key verification failed: {stderr}")
+        if any(
+            marker in lower
+            for marker in (
+                "bad configuration option",
+                "garbage at end of line",
+                "can't open user config file",
+                "no such identity",
+            )
+        ):
+            return PermanentError(f"SSH configuration error: {stderr}")
+        if error.returncode == 255:
+            return TransientError(
+                f"SSH transport lost (exit 255): {stderr or 'connection closed'}"
+            )
+        return PermanentError(
+            f"Remote command failed (exit {error.returncode}): {stderr or 'no stderr'}"
+        )
+    return TransientError(f"SSH subprocess error: {error}")
+
+
+_RETRY_AFTER_RE = re.compile(r"retry[- ]after\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def classify_github_error(error: Exception) -> FleetError:
+    """Classify GitHub CLI/API failures into auth, rate-limit, transient, or permanent."""
+    if isinstance(error, FleetError):
+        return error
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+        return TransientError(f"GitHub API timed out: {error}")
+    if isinstance(error, FileNotFoundError):
+        return PermanentError("GitHub CLI ('gh') not found on PATH")
+    if isinstance(error, OSError):
+        return TransientError(f"GitHub API transport error: {error}")
+    if isinstance(error, subprocess.CalledProcessError):
+        detail = redact(str(error.stderr or error.output or error).strip(), max_len=240)
+        lower = detail.lower()
+        retry_match = _RETRY_AFTER_RE.search(detail)
+        retry_after = float(retry_match.group(1)) if retry_match else None
+        if any(
+            marker in lower
+            for marker in (
+                "http 429",
+                "rate limit",
+                "secondary rate limit",
+                "abuse detection",
+            )
+        ):
+            return RateLimitError(
+                f"GitHub rate limit: {detail}",
+                retry_after=retry_after if retry_after is not None else 60.0,
+            )
+        if any(
+            marker in lower
+            for marker in (
+                "http 401",
+                "bad credentials",
+                "not logged into",
+                "gh auth login",
+                "requires authentication",
+                "saml",
+                "resource not accessible",
+                "http 403",
+            )
+        ):
+            return AuthError(f"GitHub auth error: {detail}")
+        if any(
+            marker in lower
+            for marker in ("http 404", "not found", "http 422", "unprocessable")
+        ):
+            return PermanentError(f"GitHub resource error: {detail}")
+        return TransientError(f"GitHub temporary error: {detail}")
+    return PermanentError(str(error))
+
+
+def ssh_cmd_for_access(access: AccessHandle) -> list[str]:
+    return ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file)
+
+
+def list_managed_containers(
+    access: AccessHandle,
+    *,
+    command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> tuple[str, ...]:
+    cmd = [
+        *ssh_cmd_for_access(access),
+        "docker ps --filter label=runr.managed=1 --format '{{.Names}}'",
+    ]
+    try:
+        res = command(
+            cmd,
+            text=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+    except subprocess.SubprocessError as err:
+        raise classify_ssh_failure(err) from None
+    names = []
+    for line in (res.stdout or "").splitlines():
+        name = line.strip()
+        if CONTAINER_NAME_RE.fullmatch(name):
+            names.append(name)
+    return tuple(sorted(names))
+
+
+def kill_managed_container(
+    access: AccessHandle,
+    container_name: str,
+    *,
+    command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> bool:
+    if not CONTAINER_NAME_RE.fullmatch(container_name):
+        raise PermanentError(
+            f"Refusing to kill non-managed container: {container_name!r}"
+        )
+    cmd = [
+        *ssh_cmd_for_access(access),
+        f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{shlex.quote(container_name)}$) "
+        '&& { [ -z "$ids" ] || docker rm -f "$ids"; }',
+    ]
+    try:
+        command(
+            cmd,
+            text=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def execute_ssh_docker_job(
+    access: AccessHandle,
+    pool: dict[str, Any],
+    jit: str,
+    *,
+    container_name: str,
+    timeout: int,
+    command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> JobOutcome:
+    if not CONTAINER_NAME_RE.fullmatch(container_name):
+        raise PermanentError(f"Invalid managed container name: {container_name!r}")
+    started = time.monotonic()
+    cmd = ssh_cmd_for_access(access)
+    try:
+        ssh.send_worker(
+            cmd,
+            [pool],
+            command,
+            jit=jit,
+            container_name=container_name,
+            timeout=timeout,
+        )
+        return JobOutcome(
+            status=JobStatus.COMPLETED,
+            exit_code=0,
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+    except subprocess.TimeoutExpired:
+        return JobOutcome(
+            status=JobStatus.TIMEOUT,
+            exit_code=None,
+            duration_seconds=round(time.monotonic() - started, 3),
+            detail=f"Job exceeded max_job_seconds ({timeout}s)",
+        )
+    except subprocess.CalledProcessError as err:
+        elapsed = round(time.monotonic() - started, 3)
+        stderr = redact(str(err.stderr or ""), max_len=240)
+        if err.returncode == 255:
+            return JobOutcome(
+                status=JobStatus.TRANSPORT_LOST,
+                exit_code=255,
+                duration_seconds=elapsed,
+                detail=stderr or "SSH connection dropped (exit 255)",
+            )
+        return JobOutcome(
+            status=JobStatus.FAILED,
+            exit_code=err.returncode,
+            duration_seconds=elapsed,
+            detail=stderr or f"Worker exited with status {err.returncode}",
+        )
+    except OSError as err:
+        return JobOutcome(
+            status=JobStatus.TRANSPORT_LOST,
+            exit_code=None,
+            duration_seconds=round(time.monotonic() - started, 3),
+            detail=redact(str(err), max_len=240),
+        )
+
+
+class Provider(ABC):
+    """Minimal common base for queue observers and managed worker providers."""
+
+    name: str
+    mode: MemberMode
+
+    def __init__(self, config: ProviderConfig | None = None) -> None:
+        self.config = config or ProviderConfig(name=getattr(self, "name", "unknown"))
+
+
+class NativeProvider(Provider):
+    """Read-only queue observer for native CI providers (QueueSource)."""
+
+    def inspect_native(self, member: MemberSpec, repos: list[str]) -> NativeReport:
+        raise PermanentError(
+            f"Provider {self.name!r} ({self.mode.value}) does not support inspect_native()"
+        )
+
+
+class ManagedProvider(Provider):
+    """Lifecycle and power controller for managed worker hosts (WorkerProvider)."""
+
+    def start(
+        self, member: MemberSpec, *, before_start: Callable[[], None]
+    ) -> StartResult:
+        raise PermanentError(
+            f"Provider {self.name!r} ({self.mode.value}) does not support start()"
+        )
+
+    def refresh_access(self, member: MemberSpec) -> AccessHandle:
+        raise PermanentError(
+            f"Provider {self.name!r} ({self.mode.value}) does not support refresh_access()"
+        )
+
+    def health(
+        self,
+        member: MemberSpec,
+        access: AccessHandle | None = None,
+        pools: list[dict[str, Any]] = (),
+    ) -> HealthReport:
+        raise PermanentError(
+            f"Provider {self.name!r} ({self.mode.value}) does not support health()"
+        )
+
+    def stop(self, member: MemberSpec, *, force: bool = False) -> StopResult:
+        raise PermanentError(
+            f"Provider {self.name!r} ({self.mode.value}) does not support stop()"
+        )
+
+    def quota(self, member: MemberSpec) -> QuotaSnapshot:
+        return QuotaSnapshot(provider=self.name)
+
+    def remaining_lifetime(
+        self,
+        member: MemberSpec,
+        *,
+        started_at: float | None = None,
+        expires_at: float | None = None,
+        owned: bool = False,
+    ) -> float | None:
+        return None
+
+    def required_lifetime(self, member: MemberSpec, job_timeout: int) -> float | None:
+        return None
+
+
+class DockerProvider(ManagedProvider):
+    """Prepare a dedicated SSH host and run one disposable Docker worker."""
+
+    def _probe_docker_health(
+        self,
+        member: MemberSpec,
+        access: AccessHandle,
+        pools: list[dict[str, Any]],
+        *,
+        state: str = "running",
+        warnings: tuple[str, ...] = (),
+        expires_at: float | None = None,
+    ) -> HealthReport:
+        try:
+            caps = ssh.check_host(
+                ssh_cmd_for_access(access), list(pools), self._command
+            )
+        except (ValueError, subprocess.SubprocessError) as err:
+            classified = (
+                classify_ssh_failure(err)
+                if isinstance(err, subprocess.SubprocessError)
+                else PermanentError(str(err))
+            )
+            return HealthReport(
+                member=member.name,
+                provider=self.name,
+                healthy=False,
+                state=state,
+                warnings=warnings,
+                error=str(classified),
+                expires_at=expires_at,
+            )
+        if (
+            member.settings.get("require_firewall", True)
+            and caps.get("ci_guard") is not True
+        ):
+            return HealthReport(
+                member=member.name,
+                provider=self.name,
+                healthy=False,
+                state=state,
+                caps=caps,
+                warnings=warnings,
+                error="Host ci_guard firewall rules are missing or inactive. Run 'runr fleet setup --apply'.",
+                expires_at=expires_at,
+            )
+        containers = list_managed_containers(access, command=self._command)
+        return HealthReport(
+            member=member.name,
+            provider=self.name,
+            healthy=True,
+            state=state,
+            caps=caps,
+            active_containers=containers,
+            warnings=warnings,
+            expires_at=expires_at,
+        )
+
+    def provision(self, member, pools, *, apply=False):
+        images = tuple(ssh.setup(member.target, pools=pools, apply=False)["images"])
+        if not apply:
+            return ProvisionResult(
+                mode="preview",
+                member=member.name,
+                provider=self.name,
+                detail=f"Prepare {member.target} with Docker and ci_guard",
+                images=images,
+            )
+        try:
+            cmd = ssh_cmd_for_access(self.refresh_access(member))
+            ssh.prepare_host(cmd, self._command)
+            caps = ssh.check_host(cmd, pools, self._command)
+        except subprocess.SubprocessError as err:
+            raise classify_ssh_failure(err) from None
+        return ProvisionResult(
+            mode="applied",
+            member=member.name,
+            provider=self.name,
+            detail=f"Prepared {member.target}",
+            images=images,
+            caps=caps,
+        )
+
+    def execute_job(
+        self,
+        member: MemberSpec,
+        access: AccessHandle,
+        pool: dict[str, Any],
+        jit: str,
+        *,
+        container_name: str,
+        timeout: int,
+    ) -> JobOutcome:
+        return execute_ssh_docker_job(
+            access,
+            pool,
+            jit,
+            container_name=container_name,
+            timeout=timeout,
+            command=self._command,
+        )
+
+    def cancel_job(
+        self, member: MemberSpec, access: AccessHandle, container_name: str
+    ) -> bool:
+        return kill_managed_container(access, container_name, command=self._command)
