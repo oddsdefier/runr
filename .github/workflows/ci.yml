@@ -98,12 +98,12 @@ jobs:
           done
 
       - name: Lint general Dockerfile
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: src/runr/assets/images/general.Dockerfile
 
       - name: Lint browser Dockerfile
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: src/runr/assets/images/browser.Dockerfile
 
