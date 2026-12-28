@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Check GitHub registration health for permanent runr workers."""
+
+import json
+import subprocess
+import sys
+
+NAMES = ROLE_NAMES
+REPOS = ROLE_REPOS
+
+
+def endpoint(role):
+    return REPOS[role]
+
+
+def read_runners(role):
+    data = subprocess.check_output(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            f"{endpoint(role)}?per_page=100",
+            "--jq",
+            ".runners[] | [.name, .status, .busy] | @tsv",
+        ],
+        text=True,
+        timeout=15,
+    )
+    runners = []
+    for line in data.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if (
+            len(parts) != 3
+            or not parts[0]
+            or not parts[1]
+            or parts[2] not in ("true", "false")
+        ):
+            raise ValueError("Invalid runner status")
+        runners.append(
+            {"name": parts[0], "status": parts[1], "busy": parts[2] == "true"}
+        )
+    return runners
+
+
+def main():
+    reports = {}
+    health = {}
+    exit_code = 0
+    for role in NAMES:
+        repo = REPOS[role]
+        if repo not in reports:
+            reports[repo] = read_runners(role)
+        matches = [
+            r for r in reports[repo] if r["name"].startswith(NAMES[role] + "-job-")
+        ]
+        online = [r for r in matches if r["status"] == "online"]
+        if not matches:
+            health[role] = "missing"
+        elif not online:
+            health[role] = "offline"
+        elif any(r["busy"] for r in online):
+            health[role] = "busy"
+        else:
+            health[role] = "idle"
+        if not online:
+            exit_code = 1
+    print(json.dumps(health))
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

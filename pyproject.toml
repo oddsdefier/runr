@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "runr"
+version = "0.1.0"
+description = "Single-job GitHub Actions runners over SSH, Tailscale, permanent Linux VPS, and Google Colab."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+keywords = ["github-actions", "self-hosted-runner", "ephemeral", "docker", "tailscale", "colab"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+]
+
+[project.scripts]
+runr = "runr.cli:main_entry"
+runr-colab = "runr.colab:main_entry"
+
+[project.urls]
+Homepage = "https://github.com/oddsdefier/runr"
+Repository = "https://github.com/oddsdefier/runr"
+Issues = "https://github.com/oddsdefier/runr/issues"
+Changelog = "https://github.com/oddsdefier/runr/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+runr = ["assets/*", "assets/images/*", "permanent/assets/*"]
+
+[tool.ruff]
+target-version = "py312"
+exclude = ["src/runr/permanent/assets/*.py.in"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+ignore = ["E501", "S101", "S108", "S310", "S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S104", "S105", "S106", "S108", "S310", "S603", "S607"]

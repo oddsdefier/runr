@@ -1,0 +1,14 @@
+{
+  "app_version": "0.1.0",
+  "actions_runner": {
+    "version": "2.339.1",
+    "sha256": {
+      "x86_64": "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f",
+      "aarch64": "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"
+    }
+  },
+  "docker_gpg_sha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+  "tailscale_gpg_sha256": "3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39",
+  "dind_rootless_image": "docker@sha256:e56c5ebc87cf108b571f65b11955793eeeda593c7ef40565e368a222c28f9ad9",
+  "colab_cli_version": "0.8.1"
+}

@@ -1,0 +1,21 @@
+table inet ci_guard
+flush table inet ci_guard
+table inet ci_guard {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "docker0" counter drop
+    iifname "br-*" counter drop
+  }
+  chain container_egress {
+    oifname "tailscale0" counter drop
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4 } counter drop
+    ip6 daddr { ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } counter drop
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "docker0" jump container_egress
+    iifname "br-*" jump container_egress
+    oifname "docker0" ct state new counter drop
+    oifname "br-*" ct state new counter drop
+  }
+}

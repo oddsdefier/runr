@@ -1,0 +1,104 @@
+#!/bin/bash
+set -euo pipefail
+action=${1:-}
+[[ "$action" == install-ci-worker || "$action" == upgrade-ci-worker ]] || exit 2
+trap 'echo "Worker check failed on line $LINENO" >&2' ERR
+umask 077
+target=/opt/ci-worker
+state=/var/lib/ci-worker
+unit=/etc/systemd/system/ci-guard.service
+exec 9>/run/ci-worker-setup.lock
+flock -n 9
+case "$(uname -m)" in
+  x86_64|aarch64) ;;
+  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+test -c /dev/fuse
+test -c /dev/net/tun
+test -x /usr/sbin/nft
+test "$(cat /proc/sys/user/max_user_namespaces)" -gt 0
+docker compose version >/dev/null
+test "$(docker info --format '{{.OSType}}')" = linux
+stage=$(mktemp -d /opt/.ci-worker.XXXXXXXX)
+backup=""
+trap 'if [[ -d "$stage" ]]; then rm -rf -- "$stage"; fi; if [[ -n "$backup" && -d "$backup" && ! -d "$target" ]]; then mv -T "$backup" "$target"; fi' EXIT
+# BUNDLE
+chmod 755 "$stage"
+chmod 644 "$stage"/*
+docker compose -f "$stage/general.yaml" config -q
+docker compose -f "$stage/db.yaml" config -q
+nft -c -f "$stage/ci-guard.nft"
+prepare_images() {
+# PREPARE_IMAGES
+}
+if [[ "$action" == upgrade-ci-worker ]]; then
+  test -d "$target" && test ! -L "$target"
+  test -d "$state" && test ! -L "$state"
+  engine=$(docker compose -f "$stage/db.yaml" config --images engine)
+  [[ $engine =~ ^docker@sha256:[0-9a-f]{64}$ ]]
+  if ! docker image inspect "$engine" >/dev/null 2>&1; then
+    docker pull "$engine" >&2
+  fi
+  if [[ -f "$stage/browser.yaml" ]]; then
+    docker compose -f "$stage/browser.yaml" config -q
+  fi
+  if ! docker image inspect runr-general:current >/dev/null 2>&1 || \
+     { [[ -f "$stage/browser.yaml" ]] && ! docker image inspect runr-browser:current >/dev/null 2>&1; }; then
+    bash "$stage/update.sh" >&2
+  fi
+  backup=$(mktemp -u /opt/.ci-worker.prev.XXXXXXXX)
+  mv -T "$target" "$backup"
+  mv -T "$stage" "$target"
+  install -m 755 "$target/ci-control" /usr/local/sbin/ci-control
+  install -m 644 "$target/ci-guard.service" "$unit"
+  install -m 644 "$target"/ci-images.{service,timer} /etc/systemd/system/
+  systemctl daemon-reload
+  nft -f "$target/ci-guard.nft"
+  nft list chain inet ci_guard container_egress >/dev/null
+  systemctl enable --now ci-guard.service ci-images.timer >&2
+  if [[ -f /etc/infra-manifest ]]; then
+    {
+      echo 'infrastructure-version=2'
+      dpkg-query -W docker-ce tailscale unattended-upgrades
+      sha256sum /etc/infra-access.nft /usr/local/sbin/infra-verify
+      sha256sum /opt/ci-worker/* /usr/local/sbin/ci-control
+    } >/etc/infra-manifest
+  fi
+  rm -rf -- "$backup"
+  backup=""
+  echo upgraded
+  exit 0
+fi
+if [[ -d "$target" && ! -L "$target" ]]; then
+  prepare_images
+  diff -qr --no-dereference "$stage" "$target" >&2
+  cmp "$target/ci-control" /usr/local/sbin/ci-control
+  cmp "$target/ci-guard.service" "$unit"
+  systemctl is-enabled --quiet ci-guard.service
+  systemctl is-active --quiet ci-guard.service
+  nft list chain inet ci_guard container_egress >/dev/null
+  echo unchanged
+  exit 0
+fi
+for path in /usr/local/sbin/ci-control "$target" "$state" "$unit"; do
+  test ! -e "$path"
+  test ! -L "$path"
+done
+test -z "$(docker ps -aq)"
+test -z "$(docker network ls --filter type=custom -q)"
+tables=$(nft list tables)
+if grep -Fxq 'table inet ci_guard' <<<"$tables"; then
+  echo "Existing ci_guard firewall" >&2
+  exit 1
+fi
+test "$(df -Pm /var/lib | awk 'END {print $4}')" -ge 8192
+prepare_images
+install -d -m 700 "$state"
+mv -T "$stage" "$target"
+install -m 755 "$target/ci-control" /usr/local/sbin/ci-control
+install -m 644 "$target/ci-guard.service" "$unit"
+systemctl daemon-reload
+systemctl enable --now ci-guard.service >&2
+nft list chain inet ci_guard container_egress >/dev/null
+# ENABLE_IMAGES
+echo installed

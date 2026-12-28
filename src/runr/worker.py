@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Standalone temporary worker. Uses only the Python standard library."""
+
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+def decode(ticket):
+    data = json.loads(base64.urlsafe_b64decode(ticket))
+    if data["host"] != "127.0.0.1" and ipaddress.ip_address(
+        data["host"]
+    ) not in ipaddress.ip_network("100.64.0.0/10"):
+        raise ValueError("Expected a private controller")
+    return data
+
+
+def receive(ticket, caps):
+    data = decode(ticket)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_verify_locations(cadata=data["cert"])
+    with (
+        socket.create_connection((data["host"], data["port"]), timeout=10) as conn,
+        ctx.wrap_socket(conn, server_hostname=data["host"]) as tls,
+    ):
+        tls.sendall(
+            json.dumps({"secret": data["secret"], "caps": caps}).encode() + b"\n"
+        )
+        tls.settimeout(900)
+        with tls.makefile("rb") as reader:
+            while True:
+                line = reader.readline(262144)
+                if not line:
+                    raise ValueError("Invitation rejected or no job available")
+                reply = json.loads(line)
+                if reply.get("ping") is not True:
+                    return reply["jit"]
+                tls.sendall(b"1")
+
+
+VERSION = "2.339.1"
+DIGESTS = {
+    "x86_64": (
+        "x64",
+        "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f",
+    ),
+    "aarch64": (
+        "arm64",
+        "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0",
+    ),
+}
+DIGEST = DIGESTS["x86_64"][1]
+ARCH_MAP = {"x64": "x86_64", "arm64": "aarch64"}
+
+
+def _free_gib(path):
+    target = Path(path)
+    while True:
+        try:
+            return shutil.disk_usage(target).free // 2**30
+        except OSError:
+            if target.parent == target:
+                return 0
+            target = target.parent
+
+
+def probe():
+    def works(command):
+        try:
+            output = subprocess.check_output(
+                command, stderr=subprocess.DEVNULL, timeout=6
+            )
+            return command[0] != "nvidia-smi" or b"GPU 0:" in output
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    has_docker = works(["docker", "info"])
+    disk_path = "/tmp"
+    if has_docker:
+        disk_path = "/var/lib/docker"
+        try:
+            root = subprocess.check_output(
+                ["docker", "info", "--format", "{{.DockerRootDir}}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=6,
+            ).strip()
+            if root:
+                disk_path = root
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    cpu = len(os.sched_getaffinity(0))
+    ram = (
+        int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
+        * 1024
+    )
+    cg = Path("/sys/fs/cgroup")
+    if (cg / "cpu.max").exists():
+        quota, period = (cg / "cpu.max").read_text().split()
+        if quota != "max":
+            cpu = min(cpu, int(quota) // int(period))
+    if (cg / "memory.max").exists():
+        limit = (cg / "memory.max").read_text().strip()
+        if limit != "max":
+            ram = min(ram, int(limit) - int((cg / "memory.current").read_text()))
+    return {
+        "cpu": cpu,
+        "ram_gib": max(0, ram // 2**30),
+        "disk_gib": _free_gib(disk_path),
+        "gpu": works(["nvidia-smi", "-L"]),
+        "docker": has_docker,
+        "arch": platform.machine() if platform.system() == "Linux" else "unsupported",
+    }
+
+
+def prepare(directory):
+    import urllib.request
+
+    arch = platform.machine()
+    if arch not in DIGESTS:
+        raise ValueError(f"Unsupported architecture: {arch}")
+    runner_arch, expected = DIGESTS[arch]
+    name = f"actions-runner-linux-{runner_arch}-{VERSION}.tar.gz"
+    url = f"https://github.com/actions/runner/releases/download/v{VERSION}/{name}"
+    with (
+        tempfile.TemporaryFile() as archive,
+        urllib.request.urlopen(url, timeout=60) as source,
+    ):
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+            archive.write(block)
+        if digest.hexdigest() != expected:
+            raise ValueError("Runner download failed checksum verification")
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode="r:gz") as bundle:
+            bundle.extractall(directory, filter="data")
+    if os.geteuid() == 0:
+        for item in directory.rglob("*"):
+            os.chown(item, 65534, 65534, follow_symlinks=False)
+        os.chown(directory, 65534, 65534)
+    result = subprocess.check_output(
+        [directory / "bin/Runner.Listener", "--version"],
+        cwd=directory,
+        text=True,
+        timeout=20,
+        env=runtime_env(directory),
+        **identity(),
+    )
+    if result.strip() != VERSION:
+        raise ValueError("Unexpected Actions runner version")
+
+
+def identity():
+    return (
+        {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
+    )
+
+
+def runtime_env(directory):
+    return {
+        "HOME": str(directory),
+        "PATH": "/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+    }
+
+
+def launch(directory, jit, run=subprocess.run):
+    env = runtime_env(directory)
+    env["ACTIONS_RUNNER_INPUT_JITCONFIG"] = jit
+    run(
+        [directory / "bin/Runner.Listener", "run"],
+        cwd=directory,
+        env=env,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        **identity(),
+    )
+
+
+def validate_repo(repo):
+    if not isinstance(repo, str) or not re.fullmatch(
+        r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", repo
+    ):
+        raise ValueError("Expected owner/repository")
+    return repo.split("/")[0]
+
+
+def reserved_label(label):
+    return label.startswith("colab-") or label in {
+        "linux",
+        "x64",
+        "self-hosted",
+        "single-job",
+        "windows",
+        "macos",
+        "arm",
+        "arm64",
+    }
+
+
+def image_key(pool):
+    profile = pool["image"]
+    if profile == "custom":
+        digest = pool.get("dockerfile_hash", "")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{12}", digest):
+            raise ValueError("Custom image requires a valid dockerfile_hash")
+        return f"custom-{digest}"
+    if profile not in ("general", "browser"):
+        raise ValueError("Unknown image profile")
+    return profile
+
+
+def validate_pool(pool):
+    validate_repo(pool["repo"])
+    label = pool["label"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,31}", label) or reserved_label(label):
+        raise ValueError(
+            f"Invalid or reserved label {label!r}. Choose a short, distinct pool name in pools.json."
+        )
+    arch = pool.get("arch", "x64")
+    if (
+        pool["image"] not in ("general", "browser", "custom")
+        or arch not in ARCH_MAP
+        or type(pool["gpu"]) is not bool
+        or any(
+            type(pool[k]) is not int or pool[k] < 1
+            for k in ("cpu", "ram_gib", "disk_gib")
+        )
+    ):
+        raise ValueError(
+            "Use image general, browser or custom, arch x64 or arm64, positive integer limits and a boolean gpu flag"
+        )
+    key = image_key(pool)
+    writers = pool.get("trusted_writers")
+    if writers is not None:
+        if (
+            not isinstance(writers, list)
+            or not writers
+            or any(
+                not isinstance(w, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", w)
+                for w in writers
+            )
+        ):
+            raise ValueError("Use valid GitHub logins for trusted_writers")
+    return key
+
+
+def validate(pool, caps):
+    project = validate_pool(pool)
+    expected_arch = ARCH_MAP[pool.get("arch", "x64")]
+    if (
+        caps["arch"] != expected_arch
+        or (pool["gpu"] and caps["gpu"] is not True)
+        or any(
+            type(caps[k]) is not int or caps[k] < pool[k]
+            for k in ("cpu", "ram_gib", "disk_gib")
+        )
+    ):
+        raise ValueError("Invalid pool or insufficient resources")
+    return project
+
+
+def image_tag(profile):
+    if profile not in ("general", "browser") and not re.fullmatch(
+        r"custom-[0-9a-f]{12}", profile
+    ):
+        raise ValueError("Unknown image profile")
+    return f"runr-{profile}:{VERSION}"
+
+
+def _find_recipe(profile):
+    base = Path(__file__).resolve().parent
+    filename = f"{profile}.Dockerfile"
+    for candidate in (
+        base / "images" / filename,
+        base / "assets" / "images" / filename,
+    ):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Dockerfile not found for image profile {profile!r}")
+
+
+def prepare_image(profile, run=subprocess.run):
+    image = image_tag(profile)
+    try:
+        run(
+            ["docker", "image", "inspect", image],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        recipe = _find_recipe(profile)
+        with tempfile.TemporaryDirectory() as context:
+            shutil.copyfile(recipe, Path(context) / "Dockerfile")
+            run(
+                [
+                    "docker",
+                    "build",
+                    "--build-arg",
+                    f"RUNNER_VERSION={VERSION}",
+                    "-t",
+                    image,
+                    context,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+    return image
+
+
+def join(ticket, caps, mode, run=subprocess.run):
+    manual = ticket.startswith("{")
+    data = json.loads(ticket) if manual else decode(ticket)
+    pool = data["pool"]
+    project = validate(pool, caps)
+
+    def registration():
+        jit = data["jit"] if manual else receive(ticket, caps)
+        if not isinstance(jit, str) or not jit or any(c.isspace() for c in jit):
+            raise ValueError("Invalid registration")
+        return jit
+
+    if mode == "docker":
+        if not caps["docker"]:
+            raise ValueError("Docker unavailable")
+        image = prepare_image(project, run)
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--init",
+            "--pull=never",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=768",
+            "--user=runner",
+            f"--cpus={pool['cpu']}",
+            f"--memory={pool['ram_gib']}g",
+            f"--memory-swap={pool['ram_gib']}g",
+            "--workdir=/home/runner",
+            "--entrypoint=/bin/bash",
+        ]
+        if pool["gpu"]:
+            cmd.extend(["--gpus", "all"])
+        cmd.extend(
+            [
+                image,
+                "-ec",
+                "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; exec ./bin/Runner.Listener run",
+            ]
+        )
+        run(cmd, input=registration() + "\n", text=True, check=True)
+    elif mode == "native":
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            directory = Path(tmp)
+            prepare(directory)
+            launch(directory, registration(), run)
+    else:
+        raise ValueError("Choose docker or native")
+
+
+def main(argv):
+    import argparse
+    import stat
+
+    parser = argparse.ArgumentParser(prog="runr")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("probe")
+    joiner = sub.add_parser("join")
+    joiner.add_argument("--file", type=Path, required=True)
+    joiner.add_argument("--mode", choices=["docker", "native"], default="docker")
+    joiner.add_argument("--disposable", action="store_true")
+    args = parser.parse_args(argv)
+    caps = probe()
+    print(json.dumps(caps), flush=True)
+    if args.action == "probe":
+        return
+    if args.mode == "native" and not args.disposable:
+        parser.error(
+            "Native execution requires an isolated disposable VM and --disposable"
+        )
+    with os.fdopen(
+        os.open(args.file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > 262144
+        ):
+            parser.error("Use a private owner-only handoff file")
+        ticket = stream.read().strip()
+    join(ticket, caps, args.mode)
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        main(sys.argv[1:])
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+    ) as error:
+        sys.exit(
+            f"Worker stopped ({type(error).__name__}). Check the invitation, resources and runtime."
+        )

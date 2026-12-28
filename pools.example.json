@@ -1,0 +1,4 @@
+{
+  "widget": {"repo": "alex/widget", "image": "general", "cpu": 2, "ram_gib": 4, "disk_gib": 6, "gpu": false},
+  "site": {"repo": "alex/site", "image": "browser", "cpu": 2, "ram_gib": 4, "disk_gib": 6, "gpu": false}
+}

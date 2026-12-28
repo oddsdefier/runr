@@ -1,0 +1,40 @@
+services:
+  runner:
+    extends:
+      file: general.yaml
+      service: runner
+    cpus: 1.5
+    mem_limit: 2g
+    memswap_limit: 2g
+    group_add: ['1000']
+    network_mode: service:engine
+    environment:
+      DOCKER_HOST: unix:///ci/docker.sock
+    volumes:
+      - /var/lib/ci-worker/db-cache:/home/runner/.cache
+      - /var/lib/ci-worker/api:/ci:ro
+      - /var/lib/ci-worker/work:/home/runner/_work
+  engine:
+    pull_policy: never
+    # Pinned docker:dind-rootless digest. Refresh periodically with `docker pull docker:dind-rootless`.
+    image: docker@sha256:e56c5ebc87cf108b571f65b11955793eeeda593c7ef40565e368a222c28f9ad9
+    command:
+      ['dockerd', '--host=unix:///ci/docker.sock', '--group=0', '--storage-driver=fuse-overlayfs']
+    cap_drop: [ALL]
+    cap_add: [SETGID, SETUID]
+    devices: [/dev/fuse, /dev/net/tun]
+    security_opt: [seccomp=unconfined, systempaths=unconfined]
+    cpus: 1.5
+    mem_limit: 2800m
+    memswap_limit: 2800m
+    cpu_shares: 256
+    environment:
+      DOCKER_HOST: unix:///ci/docker.sock
+    volumes:
+      - /var/lib/ci-worker/api:/ci
+      - /var/lib/ci-worker/docker:/home/rootless/.local/share/docker
+    healthcheck:
+      test: ['CMD', 'docker', 'info']
+      interval: 3s
+      timeout: 4s
+      retries: 20

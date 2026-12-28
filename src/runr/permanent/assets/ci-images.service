@@ -1,0 +1,9 @@
+[Unit]
+Description=Build and check GitHub Actions runner images
+Wants=network-online.target
+After=network-online.target docker.service
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/ci-worker/update.sh
+TimeoutStartSec=45min
+Nice=10

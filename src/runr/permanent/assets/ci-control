@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+cd /opt/ci-worker
+role=${1:-}
+case "$role" in
+  general) cleanup=general.conf ;;
+  browser) test -f browser.yaml; cleanup=browser.conf ;;
+  db) cleanup=db.conf ;;
+  *) exit 2 ;;
+esac
+docker_cmd=(/usr/bin/env -i PATH="$PATH" HOME=/root /usr/bin/docker)
+compose=("${docker_cmd[@]}" compose --env-file /dev/null -p "ci-$role" -f "$role.yaml")
+case "${2:-}" in
+  status)
+    "${docker_cmd[@]}" ps -a --filter "label=com.docker.compose.project=ci-$role" --format '{{.Names}} {{.State}} {{.Label "runr.registration"}} {{.Status}}'
+    ;;
+  verify)
+    [[ $role == db ]] || exit 2
+    "${docker_cmd[@]}" exec ci-db-runner-1 docker info --format '{{.SecurityOptions}}'
+    ;;
+  reset)
+    "${compose[@]}" down --volumes
+    systemd-tmpfiles --root=/var/lib/ci-worker --remove --create "./$cleanup"
+    if [[ $role == db ]]; then
+      "${compose[@]}" up -d --wait --wait-timeout 90 engine
+    fi
+    ;;
+  start)
+    reg=${3:-}
+    [[ $reg =~ ^ci-[a-z0-9-]+-$role-job-[a-f0-9]{8}$ ]] || exit 2
+    /usr/bin/env -i PATH="$PATH" HOME=/root REGISTRATION="$reg" /usr/bin/docker compose --env-file /dev/null -p "ci-$role" -f "$role.yaml" up -d --no-deps runner
+    timeout 125 "${compose[@]}" exec -T runner bash -ec 'until test -p /tmp/registration; do sleep 0.2; done; cat > /tmp/registration'
+    ;;
+  *) exit 2 ;;
+esac

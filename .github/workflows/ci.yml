@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify pin consistency
+        run: python3 -B scripts/sync-pins.py --check
+
+      - name: Run offline test suite
+        run: PYTHONPATH=src python3 -B -m unittest -v
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Verify installed wheel entrypoints outside checkout
+        run: |
+          uv venv /tmp/runr-smoke
+          uv pip install --python /tmp/runr-smoke/bin/python dist/runr-*.whl
+          cd /tmp
+          /tmp/runr-smoke/bin/runr --version
+          /tmp/runr-smoke/bin/runr workflow alex/widget
+          /tmp/runr-smoke/bin/runr setup build-host --pool alex/widget
+          /tmp/runr-smoke/bin/runr permanent --host build-01 --repo alex/widget --output /tmp/runr-perm-smoke
+          /tmp/runr-smoke/bin/runr-colab alex/widget --workflow
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Run Ruff
+        run: |
+          uvx ruff check .
+          uvx ruff format --check .
+
+      - name: Check shell syntax and ShellCheck
+        run: |
+          sh_files=(
+            install.sh
+            src/runr/assets/prepare-host.sh
+            src/runr/permanent/assets/access.sh
+            src/runr/permanent/assets/bootstrap.sh
+            src/runr/permanent/assets/ci-control
+            src/runr/permanent/assets/enable-images.sh
+            src/runr/permanent/assets/prepare-images.sh
+            src/runr/permanent/assets/update.sh
+            src/runr/permanent/assets/verify.sh
+          )
+          for f in "${sh_files[@]}"; do
+            bash -n "$f"
+          done
+          shellcheck -x -S warning \
+            install.sh \
+            src/runr/assets/prepare-host.sh \
+            src/runr/permanent/assets/access.sh \
+            src/runr/permanent/assets/bootstrap.sh \
+            src/runr/permanent/assets/ci-control \
+            src/runr/permanent/assets/update.sh \
+            src/runr/permanent/assets/verify.sh
+
+      - name: Validate Compose files
+        run: |
+          for f in src/runr/permanent/assets/general.yaml src/runr/permanent/assets/db.yaml src/runr/permanent/assets/browser.yaml; do
+            docker compose -f "$f" config -q
+          done
+
+      - name: Lint general Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: src/runr/assets/images/general.Dockerfile
+
+      - name: Lint browser Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: src/runr/assets/images/browser.Dockerfile
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [test, package, lint, secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all checks to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: ${RESULTS}"
+          for result in ${RESULTS}; do
+            if [ "${result}" != "success" ]; then
+              echo "A CI job did not pass."
+              exit 1
+            fi
+          done

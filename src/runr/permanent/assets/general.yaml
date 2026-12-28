@@ -1,0 +1,22 @@
+services:
+  runner:
+    pull_policy: never
+    image: runr-general:current
+    working_dir: /home/runner
+    init: true
+    logging:
+      driver: journald
+    entrypoint: ['/bin/bash', '-ec']
+    command:
+      - 'mkfifo /tmp/registration && read -r -t 120 ACTIONS_RUNNER_INPUT_JITCONFIG <> /tmp/registration && export ACTIONS_RUNNER_INPUT_JITCONFIG && exec ./bin/Runner.Listener run'
+    labels:
+      runr.registration: ${REGISTRATION:-pending}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    pids_limit: 768
+    cpus: 2
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpu_shares: 256
+    volumes:
+      - /var/lib/ci-worker/general-cache:/home/runner/.cache

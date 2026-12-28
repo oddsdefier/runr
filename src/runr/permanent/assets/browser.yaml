@@ -1,0 +1,15 @@
+services:
+  runner:
+    extends:
+      file: general.yaml
+      service: runner
+    image: runr-browser:current
+    memswap_limit: 5g
+    pids_limit: 768
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - /var/lib/ci-worker/browser-cache:/home/runner/.cache
+      - /var/lib/ci-worker/browser-work:/home/runner/_work

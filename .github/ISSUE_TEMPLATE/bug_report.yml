@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a defect in runr scripts, CLI, or documentation
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - SSH (`runr setup` / `runr remote`)
+        - Permanent VPS (`runr permanent`)
+        - Tailscale invite (`runr offer` / `runr join`)
+        - Google Colab (`runr-colab`)
+        - Installer (`install.sh`)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands run (remove tokens, IPs, and private repo names)
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Ubuntu 24.04 x86_64, Python 3.12, runr 0.1.0"
+    validations:
+      required: true
