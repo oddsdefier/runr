@@ -100,6 +100,7 @@ ALLOWED_PROVIDER_MEMBER_KEYS: dict[str, frozenset[str]] = {
             "fail_fast",
             "snapshot_warn_days",
             "require_firewall",
+            "work_dir",
         }
     ),
     "ssh": frozenset(
@@ -110,6 +111,7 @@ ALLOWED_PROVIDER_MEMBER_KEYS: dict[str, frozenset[str]] = {
             "start_cmd",
             "stop_cmd",
             "require_firewall",
+            "work_dir",
         }
     ),
     "boat-native": frozenset({"stale_queue_seconds"}),
@@ -439,6 +441,11 @@ def _parse_member(
                     f"Member {name!r} require_firewall must be boolean"
                 )
             settings["require_firewall"] = raw["require_firewall"]
+        if "work_dir" in raw:
+            try:
+                settings["work_dir"] = worker.validate_work_dir(raw["work_dir"])
+            except ValueError as err:
+                raise PermanentError(f"Member {name!r} work_dir: {err}") from None
     elif provider == "ssh":
         target = raw.get("target")
         if not isinstance(target, str):
@@ -468,6 +475,11 @@ def _parse_member(
                     f"Member {name!r} require_firewall must be boolean"
                 )
             settings["require_firewall"] = raw["require_firewall"]
+        if "work_dir" in raw:
+            try:
+                settings["work_dir"] = worker.validate_work_dir(raw["work_dir"])
+            except ValueError as err:
+                raise PermanentError(f"Member {name!r} work_dir: {err}") from None
     else:
         if "stale_queue_seconds" in raw:
             settings["stale_queue_seconds"] = _positive_int(

@@ -34,10 +34,11 @@ with tempfile.TemporaryDirectory() as tmp:
             raise ValueError("Invalid worker payload path")
         (root/name).write_text(source)
     worker = runpy.run_path(str(root/'worker.py'))
+    work_dir = data.get('work_dir')
+    caps = worker['probe'](work_dir=work_dir) if work_dir is not None else worker['probe']()
     if 'ticket' in data:
-        worker['join'](json.dumps(data['ticket']), worker['probe'](), 'docker')
+        worker['join'](json.dumps(data['ticket']), caps, 'docker')
     else:
-        caps = worker['probe']()
         if not caps['docker']:
             raise RuntimeError("Docker unavailable")
         profiles = [worker['validate'](pool, caps) for pool in data['pools']]
@@ -62,7 +63,11 @@ def _recipe_source(pool, profile):
     return (ASSETS / "images" / f"{profile}.Dockerfile").read_text()
 
 
-def send_worker(ssh, pools, command, jit=None, *, container_name=None, timeout=None):
+def send_worker(
+    ssh, pools, command, jit=None, *, container_name=None, timeout=None, work_dir=None
+):
+    if work_dir is not None:
+        work_dir = worker.validate_work_dir(work_dir)
     files = {"worker.py": (PACKAGE_ROOT / "worker.py").read_text()}
     for pool in pools:
         profile = worker.validate_pool(pool)
@@ -71,12 +76,16 @@ def send_worker(ssh, pools, command, jit=None, *, container_name=None, timeout=N
             files[recipe] = _recipe_source(pool, profile)
     wire_pools = [_sanitize_pool(pool) for pool in pools]
     data = {"files": files, "pools": wire_pools, "controller": controller_id()}
+    if work_dir is not None:
+        data["work_dir"] = work_dir
     if jit is not None:
         ticket = {"pool": wire_pools[0], "jit": jit}
         if container_name is not None:
             ticket["container_name"] = container_name
             if timeout is not None:
                 ticket["timeout_seconds"] = int(timeout)
+        if work_dir is not None:
+            ticket["work_dir"] = work_dir
         data["ticket"] = ticket
     effective_timeout = (
         timeout
@@ -210,8 +219,8 @@ def prepare_host(ssh, command):
         raise ValueError("Unexpected host preparation response")
 
 
-def check_host(ssh, pools, command):
-    probe = send_worker(ssh, pools, command)
+def check_host(ssh, pools, command, *, work_dir=None):
+    probe = send_worker(ssh, pools, command, work_dir=work_dir)
     caps = json.loads(probe.stdout)
     if caps.get("arch") not in ("x86_64", "aarch64") or caps.get("docker") is not True:
         raise ValueError("Host needs Linux x86_64/arm64 and Docker access")

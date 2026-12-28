@@ -1641,3 +1641,58 @@ if 'python3 -IB' in cmd:
                     ),
                 ):
                     self.assertFalse(worker._ci_guard_active())
+
+    def test_ssh_member_work_dir_validation_and_propagation(self):
+        from runr.config import load_pool
+        from runr.fleet.config import load_fleet
+        from runr.fleet.models import PermanentError
+        from runr.fleet.providers.ssh import SshProvider
+
+        cfg = json.loads(json.dumps(self.config))
+        cfg["members"][0]["work_dir"] = "/mnt/ci-work/"
+        self.path.write_text(json.dumps(cfg))
+        fleet = load_fleet(self.path)
+        member = fleet.members[0]
+        self.assertEqual(member.settings["work_dir"], "/mnt/ci-work")
+
+        # Reject unsafe work_dir values in fleet.json.
+        for bad in ("relative/dir", "/tmp", "/etc/ci-work", "/mnt/a:b", "/mnt/../x"):
+            with self.subTest(bad=bad):
+                bad_cfg = json.loads(json.dumps(self.config))
+                bad_cfg["members"][0]["work_dir"] = bad
+                self.path.write_text(json.dumps(bad_cfg))
+                with self.assertRaises(PermanentError):
+                    load_fleet(self.path)
+
+        # Verify health() and execute_job() forward work_dir to remote worker payload.
+        payloads = []
+
+        def fake_cmd(args, **kwargs):
+            if "python3 -IB -c" in " ".join(args):
+                payloads.append(json.loads(kwargs["input"]))
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout='{"cpu":4,"ram_gib":8,"disk_gib":12,"arch":"x86_64","docker":true,"gpu":false,"ci_guard":true}\n',
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        prov = SshProvider(command=fake_cmd)
+        access = prov.refresh_access(member)
+        pool = load_pool(self.home / "pools.json", REPO)
+        report = prov.health(member, access=access, pools=[pool])
+        self.assertTrue(report.healthy, report.error)
+        outcome = prov.execute_job(
+            member,
+            access,
+            pool,
+            "FAKE_JIT",
+            container_name="runr-abcdef012345",
+            timeout=60,
+        )
+        self.assertEqual(outcome.status.value, "completed")
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0].get("work_dir"), "/mnt/ci-work")
+        self.assertEqual(payloads[1].get("work_dir"), "/mnt/ci-work")
+        self.assertEqual(payloads[1]["ticket"].get("work_dir"), "/mnt/ci-work")

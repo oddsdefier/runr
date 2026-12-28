@@ -126,7 +126,7 @@ Keep untrusted code off every workflow that can target those labels.
 The [provider interface](../src/runr/fleet/provider.py) separates native queue reads from worker operations.
 Managed providers implement `start`, `refresh_access`, `health`, `stop`, and optional lifetime checks. They share Docker provisioning, firewall verification, execution, and cancellation.
 [Boat](../src/runr/fleet/providers/boat.py) checks quotas, resumes with a lifetime limit, rotates warm sandboxes before remaining TTL drops below the job requirement, and refreshes the [SSH endpoint and host key](https://docs.boat.dev/api/reference/agent/configure-sandbox-ssh-key).
-[SSH](../src/runr/fleet/providers/ssh.py) supports optional local `status_cmd`, `start_cmd`, and `stop_cmd` argument arrays for other VM providers.
+[SSH](../src/runr/fleet/providers/ssh.py) supports optional local `status_cmd`, `start_cmd`, and `stop_cmd` argument arrays for other VM providers, plus an optional `work_dir` host path (for example `/mnt/ci-work`) to bind-mount per-job `_work`, `.cache`, and `/tmp` folders and delete them after each job.
 SSH authentication or host-key errors stop immediately without invoking `start_cmd`. `status_cmd` may print `running`/`stopped` or JSON (`{"state":"running"}`), and `start_cmd` may emit `{"state":"running","changed":false}` to report an already-running host without transferring ownership. Keep this configuration under your control.
 
 The controller records start intent before requesting power and registration intent (with a unique `runner_name`) before calling GitHub.

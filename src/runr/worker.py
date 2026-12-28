@@ -114,6 +114,176 @@ def _free_gib(path):
             target = target.parent
 
 
+_BLOCKED_WORK_TOP = frozenset(
+    {
+        "etc",
+        "proc",
+        "sys",
+        "dev",
+        "boot",
+        "usr",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "root",
+        "run",
+    }
+)
+_BLOCKED_WORK_PREFIXES = (
+    ("var", "run"),
+    ("var", "lib", "docker"),
+)
+
+
+def validate_work_dir(path):
+    if (
+        not isinstance(path, str)
+        or not path
+        or not path.startswith("/")
+        or "\x00" in path
+        or ":" in path
+        or any(c.isspace() for c in path)
+    ):
+        raise ValueError("work_dir must be an absolute POSIX host path without colons")
+    if "//" in path or not re.fullmatch(r"/[A-Za-z0-9._/-]+", path):
+        raise ValueError("work_dir contains unsupported characters")
+    cleaned = path.rstrip("/")
+    parts = [part for part in cleaned.split("/") if part]
+    if len(parts) < 2 or any(part in (".", "..") for part in parts):
+        raise ValueError(
+            "work_dir must be a dedicated subdirectory at least two levels below '/'"
+        )
+    if parts[0] in _BLOCKED_WORK_TOP or any(
+        tuple(parts[: len(prefix)]) == prefix for prefix in _BLOCKED_WORK_PREFIXES
+    ):
+        raise ValueError(f"Refusing protected system path for work_dir: {cleaned}")
+    return "/" + "/".join(parts)
+
+
+def _check_work_dir_symlinks(base):
+    if base.is_symlink():
+        raise ValueError(f"Refusing symlinked work_dir: {base}")
+    cur = base
+    while cur != cur.parent:
+        if cur.exists() and cur.is_symlink() and str(cur) not in ("/tmp", "/var"):
+            raise ValueError(f"Refusing symlink in work_dir path: {cur}")
+        cur = cur.parent
+
+
+def _runner_uid_gid(image, run):
+    try:
+        res = run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=64",
+                "--user=runner",
+                "--entrypoint=/bin/sh",
+                image,
+                "-ec",
+                'printf "%s %s\\n" "$(id -u)" "$(id -g)"',
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=20,
+        )
+        out = getattr(res, "stdout", "")
+        if isinstance(out, str):
+            pieces = out.strip().split()
+            if len(pieces) == 2 and all(p.isdigit() for p in pieces):
+                return int(pieces[0]), int(pieces[1])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 1001, 1001
+
+
+def _prepare_job_dir(work_dir, container_name, image, run):
+    base = Path(validate_work_dir(work_dir))
+    _check_work_dir_symlinks(base)
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.is_symlink() or not base.is_dir():
+        raise ValueError(f"work_dir must be a real directory: {base}")
+    validate_work_dir(str(base.resolve()))
+    prefix = f"{container_name}-" if container_name else "runr-job-"
+    job_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+    subdirs = {}
+    extra_groups = []
+    if os.geteuid() == 0:
+        r_uid, r_gid = _runner_uid_gid(image, run)
+        for name in ("work", "cache", "tmp"):
+            sub = job_dir / name
+            sub.mkdir(mode=0o700)
+            os.chown(sub, r_uid, r_gid)
+            subdirs[name] = sub
+    else:
+        egid = os.getegid()
+        if egid != 0:
+            extra_groups.append(str(egid))
+        for name in ("work", "cache", "tmp"):
+            sub = job_dir / name
+            sub.mkdir(mode=0o700)
+            os.chmod(sub, 0o2770)  # noqa: S103 - Inside 0700 job_dir; group-only for container --group-add.
+            subdirs[name] = sub
+    return job_dir, subdirs, extra_groups
+
+
+def _cleanup_job_dir(job_dir, subdirs, image, extra_groups, run):
+    if not job_dir.exists():
+        return
+    try:
+        shutil.rmtree(job_dir)
+        return
+    except OSError:
+        pass
+    cleanup_cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=128",
+        "--user=runner",
+    ]
+    for gid in extra_groups:
+        cleanup_cmd.extend(["--group-add", gid])
+    mounted = []
+    for name in ("work", "cache", "tmp"):
+        sub = subdirs[name]
+        if sub.exists():
+            cleanup_cmd.extend(["-v", f"{sub}:/cleanup/{name}"])
+            mounted.append(f"/cleanup/{name}")
+    if mounted:
+        targets = " ".join(mounted)
+        globs = " ".join(f"{m}/* {m}/.[!.]* {m}/..?*" for m in mounted)
+        cleanup_cmd.extend(
+            [
+                "--entrypoint=/bin/sh",
+                image,
+                "-ec",
+                f"chmod -R u+w {targets} 2>/dev/null || true; rm -rf {globs}",
+            ]
+        )
+        try:
+            run(
+                cleanup_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    shutil.rmtree(job_dir, ignore_errors=False)
+
+
 _REQUIRED_EGRESS_V4 = (
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -309,7 +479,7 @@ def _ci_guard_active():
     return False
 
 
-def probe():
+def probe(work_dir=None):
     def works(command):
         try:
             output = subprocess.check_output(
@@ -321,7 +491,9 @@ def probe():
 
     has_docker = works(["docker", "info"])
     disk_path = "/tmp"
-    if has_docker:
+    if work_dir is not None:
+        disk_path = validate_work_dir(work_dir)
+    elif has_docker:
         disk_path = "/var/lib/docker"
         try:
             root = subprocess.check_output(
@@ -599,63 +771,98 @@ def join(ticket, caps, mode, run=subprocess.run):
     if mode == "docker":
         if not caps["docker"]:
             raise ValueError("Docker unavailable")
-        image = prepare_image(project, run)
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--init",
-            "--pull=never",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=768",
-            "--user=runner",
-            f"--cpus={pool['cpu']}",
-            f"--memory={pool['ram_gib']}g",
-            f"--memory-swap={pool['ram_gib']}g",
-            "--workdir=/home/runner",
-            "--entrypoint=/bin/bash",
-        ]
         cname = data.get("container_name")
-        if cname is not None:
-            if not isinstance(cname, str) or not re.fullmatch(
-                r"runr-[0-9a-f]{12,32}", cname
-            ):
-                raise ValueError("Invalid container name")
-            cmd.extend(["--name", cname, "--label", "runr.managed=1"])
-        if pool["gpu"]:
-            cmd.extend(["--gpus", "all"])
-        cmd.extend(
-            [
-                image,
-                "-ec",
-                "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; exec ./bin/Runner.Listener run",
-            ]
-        )
+        if cname is not None and (
+            not isinstance(cname, str)
+            or not re.fullmatch(r"runr-[0-9a-f]{12,32}", cname)
+        ):
+            raise ValueError("Invalid container name")
         timeout_seconds = data.get("timeout_seconds")
         if timeout_seconds is not None and (
             type(timeout_seconds) is not int or timeout_seconds < 1
         ):
             raise ValueError("Invalid timeout_seconds")
-        run_kwargs = {"input": registration() + "\n", "text": True, "check": True}
-        if timeout_seconds is not None:
-            run_kwargs["timeout"] = timeout_seconds
+        work_dir = data.get("work_dir")
+        if work_dir is not None:
+            work_dir = validate_work_dir(work_dir)
+            _check_work_dir_symlinks(Path(work_dir))
+        image = prepare_image(project, run)
+        job_dir = None
+        subdirs = None
+        extra_groups = []
+        if work_dir is not None:
+            job_dir, subdirs, extra_groups = _prepare_job_dir(
+                work_dir, cname, image, run
+            )
         try:
-            run(cmd, **run_kwargs)
-        except subprocess.TimeoutExpired:
+            cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--init",
+                "--pull=never",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=768",
+                "--user=runner",
+                f"--cpus={pool['cpu']}",
+                f"--memory={pool['ram_gib']}g",
+                f"--memory-swap={pool['ram_gib']}g",
+                "--workdir=/home/runner",
+                "--entrypoint=/bin/bash",
+            ]
+            for gid in extra_groups:
+                cmd.extend(["--group-add", gid])
+            if subdirs is not None:
+                cmd.extend(
+                    [
+                        "-v",
+                        f"{subdirs['work']}:/home/runner/_work",
+                        "-v",
+                        f"{subdirs['cache']}:/home/runner/.cache",
+                        "-v",
+                        f"{subdirs['tmp']}:/tmp",
+                        "-e",
+                        "XDG_CACHE_HOME=/home/runner/.cache",
+                        "-e",
+                        "TMPDIR=/tmp",
+                        "-e",
+                        "npm_config_cache=/home/runner/.cache/npm",
+                    ]
+                )
             if cname is not None:
-                try:
-                    run(
-                        ["docker", "rm", "-f", cname],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                        timeout=20,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            raise
+                cmd.extend(["--name", cname, "--label", "runr.managed=1"])
+            if pool["gpu"]:
+                cmd.extend(["--gpus", "all"])
+            cmd.extend(
+                [
+                    image,
+                    "-ec",
+                    "read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; exec ./bin/Runner.Listener run",
+                ]
+            )
+            run_kwargs = {"input": registration() + "\n", "text": True, "check": True}
+            if timeout_seconds is not None:
+                run_kwargs["timeout"] = timeout_seconds
+            try:
+                run(cmd, **run_kwargs)
+            except subprocess.TimeoutExpired:
+                if cname is not None:
+                    try:
+                        run(
+                            ["docker", "rm", "-f", cname],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=20,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                raise
+        finally:
+            if job_dir is not None and subdirs is not None:
+                _cleanup_job_dir(job_dir, subdirs, image, extra_groups, run)
     elif mode == "native":
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             directory = Path(tmp)

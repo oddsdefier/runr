@@ -244,6 +244,7 @@ def execute_ssh_docker_job(
     *,
     container_name: str,
     timeout: int,
+    work_dir: str | None = None,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> JobOutcome:
     if not CONTAINER_NAME_RE.fullmatch(container_name):
@@ -258,6 +259,7 @@ def execute_ssh_docker_job(
             jit=jit,
             container_name=container_name,
             timeout=timeout,
+            work_dir=work_dir,
         )
         return JobOutcome(
             status=JobStatus.COMPLETED,
@@ -375,9 +377,13 @@ class DockerProvider(ManagedProvider):
         warnings: tuple[str, ...] = (),
         expires_at: float | None = None,
     ) -> HealthReport:
+        work_dir = member.settings.get("work_dir")
         try:
             caps = ssh.check_host(
-                ssh_cmd_for_access(access), list(pools), self._command
+                ssh_cmd_for_access(access),
+                list(pools),
+                self._command,
+                work_dir=work_dir,
             )
         except (ValueError, subprocess.SubprocessError) as err:
             classified = (
@@ -433,7 +439,9 @@ class DockerProvider(ManagedProvider):
         try:
             cmd = ssh_cmd_for_access(self.refresh_access(member))
             ssh.prepare_host(cmd, self._command)
-            caps = ssh.check_host(cmd, pools, self._command)
+            caps = ssh.check_host(
+                cmd, pools, self._command, work_dir=member.settings.get("work_dir")
+            )
         except subprocess.SubprocessError as err:
             raise classify_ssh_failure(err) from None
         return ProvisionResult(
@@ -461,6 +469,7 @@ class DockerProvider(ManagedProvider):
             jit,
             container_name=container_name,
             timeout=timeout,
+            work_dir=member.settings.get("work_dir"),
             command=self._command,
         )
 
