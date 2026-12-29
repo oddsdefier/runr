@@ -572,3 +572,155 @@ class Recovery(unittest.TestCase):
         report2 = coord_with_store.setup(apply=False)
         self.assertEqual(report2["mode"], "preview")
         self.assertEqual(self.store.read_events(), [])
+
+    def test_timed_out_wake_stops_started_vm_and_clears_ownership(self):
+        from runr.config import load_pool
+        from runr.fleet.models import StopResult, TransientError
+
+        self.path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(
+                            self.member,
+                            idle_stop_policy="if_started",
+                            stop_cmd=["/bin/true"],
+                        )
+                    ],
+                )
+            )
+        )
+        pool = load_pool(self.root / "pools.json", "alex/widget")
+        provider = Mock()
+
+        def timed_out_start(member, *, before_start):
+            before_start()
+            raise TransientError("start_cmd timed out")
+
+        provider.start.side_effect = timed_out_start
+        provider.stop.return_value = StopResult(
+            member="vm", provider="ssh", was_running=True, state="stopped"
+        )
+        coord = FleetCoordinator(
+            load_fleet(self.path),
+            self.store,
+            providers={"ssh": provider},
+            queue_fn=lambda p: [19],
+            authorize_fn=Mock(),
+            sleep=lambda s: None,
+        )
+        coord.drain([pool], max_jobs=1)
+        provider.stop.assert_called_once()
+        self.assertNotIn("started_by_fleet", self.store.load()["members"].get("vm", {}))
+
+    def test_drain_preview_succeeds_while_another_controller_holds_drain_lock(self):
+        from runr.config import load_pool
+
+        pool = load_pool(self.root / "pools.json", "alex/widget")
+        coord = FleetCoordinator(
+            load_fleet(self.path),
+            self.store,
+            providers={"ssh": Mock()},
+            queue_fn=lambda p: [19],
+            authorize_fn=Mock(),
+        )
+        with self.store.flock("fleet-drain"):
+            report = coord.drain([pool], dry_run=True)
+        self.assertEqual(report["reason"], "dry_run")
+        self.assertEqual(len(report["planned"]), 1)
+
+    def test_leadership_loss_during_close_exits_nonzero_in_cli(self):
+        from unittest.mock import patch
+
+        from runr.fleet.cli import _drain_main
+
+        fake_report = {
+            "run_id": "abc123",
+            "reason": "leadership_lost",
+            "dispatched": 1,
+            "completed": 1,
+            "failed": 0,
+            "timed_out": 0,
+            "transport_lost": 0,
+            "cost_usd": 0.0,
+            "errors": [],
+            "stop_errors": [],
+            "planned": [],
+            "stopped_members": [],
+        }
+        with (
+            patch("runr.fleet.cli.load_fleet", return_value=load_fleet(self.path)),
+            patch("runr.fleet.cli._load_pools", return_value=[{"repo": "alex/widget"}]),
+            patch.object(FleetCoordinator, "drain", return_value=fake_report),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            _drain_main(["alex/widget", "--apply"])
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_out_of_order_reconciled_then_finished_counts_conclusion_once(self):
+        self.store.emit_event(
+            "lease_reconciled",
+            provider="ssh",
+            member="vm",
+            runner_id=77,
+            job_conclusion="success",
+        )
+        self.store.emit_event(
+            "job_finished",
+            provider="ssh",
+            member="vm",
+            runner_id=77,
+            status="completed",
+            job_conclusion="success",
+        )
+        self.assertEqual(
+            self.store.summarize_metrics()["totals"]["conclusions"], {"success": 1}
+        )
+
+    def test_boat_token_reads_current_home_not_import_time_home(self):
+        from unittest.mock import patch
+
+        from runr.fleet.providers.boat import BoatProvider
+
+        fake_home = self.root / "boat-home"
+        cfg = fake_home / ".config/ascii/boat/config.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"token": "boat_home_token_1234"}))
+        with patch.dict(
+            os.environ,
+            {"HOME": str(fake_home), "BOAT_API_KEY": "", "BOAT_TOKEN": ""},
+        ):
+            self.assertEqual(BoatProvider()._resolve_token(), "boat_home_token_1234")
+
+    def test_unpause_and_reconcile_previews_do_not_create_empty_sqlite_db(self):
+        from unittest.mock import patch
+
+        from runr.fleet.cli import _unpause_main
+
+        fresh_state = self.root / "preview-empty-state"
+        with patch.dict(
+            os.environ,
+            RUNR_FLEET_STATE_DIR=str(fresh_state),
+            RUNR_FLEET_CONFIG=str(self.path),
+        ):
+            _unpause_main([])
+            self.assertFalse(fresh_state.exists())
+
+            coord = FleetCoordinator(
+                load_fleet(self.path),
+                providers={"ssh": Mock()},
+                queue_fn=lambda p: [19],
+                authorize_fn=Mock(),
+                list_runners_fn=lambda repo: [],
+            )
+            report = coord.reconcile(pools=[{"repo": "alex/widget"}], apply=False)
+            self.assertEqual(report["mode"], "preview")
+            self.assertFalse(fresh_state.exists())
+
+            from runr.config import load_pool
+
+            pool = load_pool(self.root / "pools.json", "alex/widget")
+            drain_report = coord.drain([pool], dry_run=True)
+            self.assertEqual(drain_report["reason"], "dry_run")
+            self.assertFalse(fresh_state.exists())

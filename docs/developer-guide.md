@@ -7,7 +7,7 @@ Start with [architecture](architecture.md) for the short map and [SECURITY.md](.
 
 Five constraints hold this codebase together. Break one and something subtle fails on a remote machine you do not control.
 
-1. **Zero runtime dependencies.** Controller code uses only Python 3.12+ standard library modules and shells out to `gh`, `ssh`, `tailscale`, `openssl`, and `colab`. Ruff, ShellCheck, and `uv` are dev tools only.
+1. **Zero runtime dependencies.** Controller code uses only Python 3.12+ standard library modules and shells out to `gh`, `ssh`, `tailscale`, `openssl`, `colab`, and `boat` (plus optional `libpq.so.5` via `ctypes` for PostgreSQL HA storage). Ruff, ShellCheck, and `uv` are dev tools only.
 2. **`src/runr/worker.py` has no `runr` imports.** It travels as a single file over SSH stdin and into Colab runtimes. `tests/test_pins.py` parses its AST and fails CI on any `runr` or relative import. Keep it compatible with Python 3.10.12+ (the minimum for `tarfile.extractall(..., filter="data")`) and avoid third-party imports; those two limits are enforced by review, not the AST test.
 3. **All tests run offline.** No test touches GitHub, Docker Hub, SSH hosts, Tailscale, or Colab. Pass fake callables or put stub binaries on `PATH`; the invite test binds TLS on `127.0.0.1` only.
 4. **No secret in `argv`.** Process listings leak arguments to local users. JIT configs and Tailscale auth keys travel over stdin, a FIFO (`/tmp/registration`), a verified TLS socket, or short-lived `0600` files (`runr` sets `umask 0o077`). The four unencrypted files that touch disk are invite tickets, manual Colab handoffs, Colab `job.json` (unlinked before launch), and operator-supplied Tailscale auth keys. Do not add a fifth.

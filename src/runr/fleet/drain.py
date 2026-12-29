@@ -74,10 +74,11 @@ class _Drain:
         max_usd: float | None,
         keep_warm: bool,
         *,
+        store: Any | None = None,
         wake_event: threading.Event | None = None,
     ) -> None:
         self.c = coord
-        self.store = coord.store
+        self.store = coord.store if store is None else store
         self.clock = coord._clock
         self.members = members
         self.defaults = coord.fleet.defaults
@@ -688,7 +689,8 @@ class _Drain:
             detail=outcome.detail,
         )
         if status == JobStatus.COMPLETED:
-            self.store.record_member_success(m.name)
+            if not self.leadership_lost:
+                self.store.record_member_success(m.name)
         elif status != JobStatus.CANCELLED or slot.cancelled:
             self.error(f"{m.name}: {outcome.detail or status.value}")
             if limited or self.leadership_lost:
@@ -703,11 +705,11 @@ class _Drain:
             ):
                 self.event("circuit_opened", member=m.name, provider=m.provider)
 
-    def _assert_close_authorized(self, name: str, host: _Host) -> None:
+    def _assert_close_authorized(self, name: str, host: _Host) -> bool:
         if self.leadership_lost:
             raise StaleLeaderError(f"Leadership lost before closing {name}")
 
-        def _check(state: dict[str, Any]) -> None:
+        def _check(state: dict[str, Any]) -> bool:
             if any(
                 record["member"] == name for record in state.get("leases", {}).values()
             ):
@@ -722,8 +724,12 @@ class _Drain:
                     raise StaleLeaderError(
                         f"Worker {name} is now owned by another controller"
                     )
+                return True
+            return False
 
-        self.store.update(_check, require_fence_token=self.fence_token or None)
+        return bool(
+            self.store.update(_check, require_fence_token=self.fence_token or None)
+        )
 
     def close(self, name: str) -> None:
         with self._report_lock:
@@ -732,12 +738,13 @@ class _Drain:
             return
         m = host.member
         provider = self.c._provider(m)
-        should_stop = m.idle_stop_policy == IdleStopPolicy.ALWAYS or (
-            host.owned and m.idle_stop_policy == IdleStopPolicy.IF_STARTED
-        )
         fence = self.fence_token or None
         try:
-            self._assert_close_authorized(name, host)
+            if self._assert_close_authorized(name, host):
+                host.owned = True
+            should_stop = m.idle_stop_policy == IdleStopPolicy.ALWAYS or (
+                host.owned and m.idle_stop_policy == IdleStopPolicy.IF_STARTED
+            )
             if should_stop and not self.keep_warm:
                 self.store.set_worker_state(
                     name,
@@ -786,7 +793,8 @@ class _Drain:
                     fence_token=fence,
                     require_fence_token=fence,
                 )
-        except StaleLeaderError:
+        except StaleLeaderError as err:
+            self.error(str(err))
             self.leadership_lost = True
             self.shutdown.set()
             return
@@ -807,7 +815,8 @@ class _Drain:
                     now=self.clock(),
                     require_fence_token=fence,
                 )
-            except StaleLeaderError:
+            except StaleLeaderError as stale_err:
+                self.error(str(stale_err))
                 self.leadership_lost = True
                 self.shutdown.set()
                 return

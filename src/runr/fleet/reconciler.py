@@ -28,6 +28,29 @@ from runr.fleet.state import FleetStore
 MAX_PARALLEL_SHUTDOWNS = 8
 
 
+def preview_emergency_stop(
+    members: list[MemberSpec],
+    *,
+    pools: list[dict[str, Any]] = (),
+    force: bool = False,
+    pause: bool = False,
+) -> dict[str, Any]:
+    return {
+        "mode": "preview",
+        "pause": pause,
+        "force": force,
+        "members": [
+            {
+                "name": m.name,
+                "provider": m.provider,
+                "policy": m.idle_stop_policy.value,
+            }
+            for m in members
+        ],
+        "pools": [p["repo"] for p in pools],
+    }
+
+
 class FleetReconciler:
     """Handles independent crash recovery, release, inventory sweeps, and emergency shutdown."""
 
@@ -487,20 +510,9 @@ class FleetReconciler:
     ) -> dict[str, Any]:
         run_id = secrets.token_hex(6)
         if not apply:
-            return {
-                "mode": "preview",
-                "pause": pause,
-                "force": force,
-                "members": [
-                    {
-                        "name": m.name,
-                        "provider": m.provider,
-                        "policy": m.idle_stop_policy.value,
-                    }
-                    for m in members
-                ],
-                "pools": [p["repo"] for p in pools],
-            }
+            return preview_emergency_stop(
+                members, pools=pools, force=force, pause=pause
+            )
 
         if pause:
             self.store.set_paused(True, pause_reason)

@@ -10,6 +10,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, cast
 
@@ -32,7 +33,8 @@ from runr.fleet.models import (
 from runr.fleet.protocols import ManagedWorker, QueueSource
 from runr.fleet.provider import Provider
 from runr.fleet.providers import build_providers
-from runr.fleet.reconciler import FleetReconciler
+from runr.fleet.reconciler import FleetReconciler, preview_emergency_stop
+from runr.fleet.state import EmptyReadOnlyState, has_sqlite_state
 
 
 class FleetCoordinator:
@@ -476,6 +478,15 @@ class FleetCoordinator:
     ) -> None:
         return self.reconciler.release(lease, access=access, timeout=timeout)
 
+    def _preview_store(self) -> Any:
+        if (
+            self._store is None
+            and self.fleet.storage.backend == "sqlite"
+            and not has_sqlite_state()
+        ):
+            return EmptyReadOnlyState()
+        return self.store
+
     def reconcile(
         self,
         pools: list[dict[str, Any]] = (),
@@ -484,6 +495,26 @@ class FleetCoordinator:
         run_id: str | None = None,
         check_inventory: bool = False,
     ) -> dict[str, Any]:
+        if (
+            not apply
+            and self._store is None
+            and self.fleet.storage.backend == "sqlite"
+            and not has_sqlite_state()
+        ):
+            reconciler = FleetReconciler(
+                self.fleet,
+                EmptyReadOnlyState(),
+                self._provider,
+                list_runners_fn=self._authenticated_runners,
+                delete_runner_fn=self._delete_runner,
+                get_job_fn=self._get_job,
+                sleep=self._sleep,
+                clock=self._clock,
+                entry_point=self._entry_point,
+            )
+            return reconciler.reconcile(
+                pools, apply=False, run_id=run_id, check_inventory=check_inventory
+            )
         return self.reconciler.reconcile(
             pools, apply=apply, run_id=run_id, check_inventory=check_inventory
         )
@@ -500,20 +531,9 @@ class FleetCoordinator:
     ) -> dict[str, Any]:
         members = self._select_members(member_names, orchestrated_only=True)
         if not apply:
-            return {
-                "mode": "preview",
-                "pause": pause,
-                "force": force,
-                "members": [
-                    {
-                        "name": m.name,
-                        "provider": m.provider,
-                        "policy": m.idle_stop_policy.value,
-                    }
-                    for m in members
-                ],
-                "pools": [p["repo"] for p in pools],
-            }
+            return preview_emergency_stop(
+                members, pools=pools, force=force, pause=pause
+            )
         return self.reconciler.emergency_stop(
             members,
             pools=pools,
@@ -548,8 +568,10 @@ class FleetCoordinator:
         if max_usd is not None and (not math.isfinite(max_usd) or max_usd < 0):
             raise PermanentError("--max-usd must be non-negative and finite")
         members = self._select_members(member_names, orchestrated_only=True)
-        with self.store.flock("fleet-drain"):
-            paused, reason = self.store.is_paused()
+        lock_ctx = nullcontext() if dry_run else self.store.flock("fleet-drain")
+        with lock_ctx:
+            store = self._preview_store() if dry_run else self.store
+            paused, reason = store.is_paused()
             if paused:
                 raise PermanentError(
                     f"Fleet is paused ({reason}). Run 'runr fleet unpause --apply' to resume."
@@ -562,6 +584,7 @@ class FleetCoordinator:
                 max_minutes,
                 max_usd,
                 keep_warm,
+                store=store,
                 wake_event=wake_event,
             )
             handlers = {}

@@ -104,6 +104,42 @@ def fleet_state_dir() -> Path:
     return Path.home() / ".local/state/runr/fleet"
 
 
+def has_sqlite_state(root: Path | None = None) -> bool:
+    base = fleet_state_dir() if root is None else Path(root)
+    return (base / "fleet.db").exists() or (base / "state.json").exists()
+
+
+class EmptyReadOnlyState:
+    """In-memory empty state view used for previews before any SQLite DB exists."""
+
+    def load(self) -> dict[str, Any]:
+        return _empty_state()
+
+    def is_paused(self) -> tuple[bool, str]:
+        return False, ""
+
+    def daily_spend(
+        self, *, provider: str | None = None, day: str | None = None
+    ) -> float:
+        return 0.0
+
+    def circuit_open_until(
+        self, member: str, *, now: float | None = None
+    ) -> float | None:
+        return None
+
+    def provider_cooldown_until(
+        self, provider: str, *, now: float | None = None
+    ) -> float | None:
+        return None
+
+    def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
+        return []
+
+    def orphaned_started_vms(self) -> list[tuple[str, dict[str, Any]]]:
+        return []
+
+
 def _utc_now() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -524,6 +560,17 @@ class FleetState(ABC):
         all_pickup: list[float] = []
         all_job: list[float] = []
 
+        def _record_conclusion(rec: dict[str, Any], prov: str) -> None:
+            conclusion = rec.get("job_conclusion")
+            if not (isinstance(conclusion, str) and conclusion):
+                return
+            rid = rec.get("runner_id")
+            key = (prov, rec.get("member"), rid) if rid is not None else None
+            if key is None or key not in counted_conclusions:
+                conclusions[conclusion] += 1
+                if key is not None:
+                    counted_conclusions.add(key)
+
         for rec in events:
             ev = rec.get("event")
             prov = str(rec.get("provider") or "unknown")
@@ -532,12 +579,7 @@ class FleetState(ABC):
                 if status in totals:
                     totals[status] += 1
                     by_provider[prov][status] += 1
-                conclusion = rec.get("job_conclusion")
-                if isinstance(conclusion, str) and conclusion:
-                    conclusions[conclusion] += 1
-                    rid = rec.get("runner_id")
-                    if rid is not None:
-                        counted_conclusions.add((prov, rec.get("member"), rid))
+                _record_conclusion(rec, prov)
                 if isinstance(rec.get("duration_s"), (int, float)):
                     val = float(rec["duration_s"])
                     all_job.append(val)
@@ -566,14 +608,7 @@ class FleetState(ABC):
                 totals["budget_blocks"] += 1
             elif ev == "lease_reconciled":
                 totals["reconciled_leases"] += 1
-                conclusion = rec.get("job_conclusion")
-                if isinstance(conclusion, str) and conclusion:
-                    rid = rec.get("runner_id")
-                    key = (prov, rec.get("member"), rid) if rid is not None else None
-                    if key is None or key not in counted_conclusions:
-                        conclusions[conclusion] += 1
-                        if key is not None:
-                            counted_conclusions.add(key)
+                _record_conclusion(rec, prov)
             elif ev == "emergency_stop":
                 totals["emergency_stops"] += 1
             elif ev == "vm_stop_failed":

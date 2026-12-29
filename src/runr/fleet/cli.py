@@ -23,7 +23,7 @@ from runr.fleet.ha import open_store
 from runr.fleet.health import evaluate_health
 from runr.fleet.models import MemberMode, PermanentError
 from runr.fleet.scheduler import FleetCoordinator
-from runr.fleet.state import FleetStore, fleet_state_dir
+from runr.fleet.state import FleetStore, fleet_state_dir, has_sqlite_state
 from runr.fleet.webhook import WebhookWakeServer, load_webhook_secret
 
 
@@ -297,7 +297,11 @@ def _drain_main(argv: list[str]) -> None:
             )
         for message in report["errors"]:
             print(message, file=sys.stderr)
-    if report["stop_errors"] or report["errors"] or report["reason"] == "interrupted":
+    if (
+        report["stop_errors"]
+        or report["errors"]
+        or report["reason"] in ("interrupted", "leadership_lost")
+    ):
         sys.exit(1)
 
 
@@ -387,6 +391,12 @@ def _unpause_main(argv: list[str]) -> None:
     )
     parser.add_argument("--apply", action="store_true", help="resume scheduling")
     args = parser.parse_args(argv)
+    if not args.apply:
+        cfg = fleet_config_path()
+        backend = load_fleet(cfg).storage.backend if cfg.is_file() else "sqlite"
+        if backend == "sqlite" and not has_sqlite_state():
+            print("Fleet is not paused.")
+            return
     store = _default_store()
     paused, reason = store.is_paused()
     if not paused:

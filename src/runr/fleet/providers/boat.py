@@ -39,8 +39,13 @@ from runr.fleet.provider import DockerProvider
 from runr.fleet.state import fleet_state_dir
 
 DEFAULT_BOAT_API_URL = "https://boat.dev"
-DEFAULT_BOAT_CONFIG = Path.home() / ".config/ascii/boat/config.json"
 MAX_BOAT_CONFIG_BYTES = 65536
+
+
+def _default_boat_config() -> Path:
+    return Path.home() / ".config/ascii/boat/config.json"
+
+
 MAX_PUBKEY_BYTES = 16384
 MAX_API_RESPONSE_BYTES = 262144
 HOST_KEY_RE = re.compile(
@@ -393,7 +398,7 @@ class BoatProvider(DockerProvider):
             if val:
                 return val
 
-        cfg_path = DEFAULT_BOAT_CONFIG
+        cfg_path = _default_boat_config()
         if not cfg_path.exists():
             raise AuthError(
                 f"Boat API credential not found in {', '.join(env_keys)} or {cfg_path}"
