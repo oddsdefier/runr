@@ -334,9 +334,9 @@ class Recovery(unittest.TestCase):
         provider.refresh_access.return_value = self.access
 
         def run_job(*args, **kwargs):
-            now[0] += 120.0
+            takeover = now[0] + 120.0
             new_leader = self.store.acquire_leader(
-                "fleet-drain", leader_id="new-ctrl", ttl_seconds=60.0, now=now[0]
+                "fleet-drain", leader_id="new-ctrl", ttl_seconds=60.0, now=takeover
             )
             self.store.record_vm_started(
                 "vm",
@@ -346,6 +346,7 @@ class Recovery(unittest.TestCase):
                 fence_token=new_leader.fence_token,
                 require_fence_token=new_leader.fence_token,
             )
+            now[0] = takeover
             return JobOutcome(JobStatus.COMPLETED)
 
         provider.execute_job.side_effect = run_job
