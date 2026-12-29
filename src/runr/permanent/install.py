@@ -216,14 +216,7 @@ def worker_script(files):
             lines.append(
                 f"cat > \"$stage/{Path(name).name}\" <<'CI_EOF'\n{data.rstrip()}\nCI_EOF"
             )
-    prepare_images = (PERMANENT_ASSETS / "prepare-images.sh").read_text()
-    enable_images = (PERMANENT_ASSETS / "enable-images.sh").read_text()
-    script = (
-        (PERMANENT_ASSETS / "worker.sh.in")
-        .read_text()
-        .replace("# PREPARE_IMAGES", prepare_images)
-        .replace("# ENABLE_IMAGES", enable_images)
-    )
+    script = (PERMANENT_ASSETS / "worker.sh.in").read_text()
     return script.replace("# BUNDLE", "\n".join(lines))
 
 
@@ -343,7 +336,6 @@ def load_saved_target(base, a):
     elif a.ip != saved_ip:
         sys.exit("Worker IP differs from existing installation")
     check_ip(a.ip)
-    return saved_user
 
 
 def saved_node_id(base):
@@ -358,24 +350,19 @@ def saved_node_id(base):
 
 
 def prepare(a, base):
-    if base.is_symlink():
-        sys.exit("refusing a linked controller directory")
-    if base.exists():
-        previous = (base / "target").read_text().split()
-        if (
-            len(previous) != 3
-            or previous[0] != f"{a.user}@{a.host}"
-            or previous[2] != a.repo
-        ):
+    resolved, info = _verified_controller_dir(a)
+    if resolved is not None:
+        saved_user, saved_ip = info
+        if saved_user != a.user:
             sys.exit("existing controller assignment differs")
-        a.ip = previous[1]
+        a.ip = saved_ip
         check_ip(a.ip)
         pin_node(a)
-        stage(base, bundle(a))
+        stage(resolved, bundle(a))
         a.resume_ip = a.ip
-    mode = "resume" if base.exists() or matching_peers(a.host) else "new"
+    mode = "resume" if resolved is not None or matching_peers(a.host) else "new"
     key = ""
-    if a.auth_key_file and not base.exists():
+    if a.auth_key_file and resolved is None:
         key = read_auth_key(a.auth_key_file)
     script = shlex.quote((PERMANENT_ASSETS / "bootstrap.sh").read_text())
     remote = f"bash -c {script} -- prepare-ci-worker {a.host} {a.repo} {mode}"
@@ -703,15 +690,3 @@ def main(argv=None):
         print(
             "Offline preview only. Use --output DIR to review files or --apply to install."
         )
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    try:
-        main()
-    except subprocess.CalledProcessError as error:
-        sys.exit(
-            f"{error.cmd[0]} exited with status {error.returncode}. Check the error above."
-        )
-    except (ValueError, OSError) as error:
-        sys.exit(str(error))

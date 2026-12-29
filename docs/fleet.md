@@ -145,7 +145,7 @@ An open lease blocks reassignment until cleanup succeeds. Watch mode checks leas
 The scheduler skips failed workers for the remaining drain. Three consecutive failures open a five-minute cooldown across drains.
 A provider rate limit delays new starts there. A fresh drain checks GitHub again before registering workers.
 
-State lives in SQLite WAL (`fleet.db`) under `~/.local/state/runr/fleet` unless you set `RUNR_FLEET_STATE_DIR`, with `state.json` and rotating `events.jsonl` mirrors for quick inspection.
+State lives in SQLite WAL (`fleet.db`) under `~/.local/state/runr/fleet` unless you set `RUNR_FLEET_STATE_DIR`.
 Keep this directory private (`0700`). SQLite records leader leases, monotonic fencing tokens, controller heartbeats, explicit worker states, persisted provider cooldowns, indexed event metrics (separating worker exit status from GitHub job conclusions), and provider balance snapshots for cost-drift reconciliation.
 For multiple controllers, install the PostgreSQL client library (`libpq.so.5`) on each Linux controller.
 Set `RUNR_FLEET_DSN` privately and add this field to `fleet.json`.

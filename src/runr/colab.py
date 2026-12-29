@@ -13,12 +13,6 @@ from pathlib import Path
 from runr import PACKAGE_ROOT, config, github, lock
 
 
-def load_pool(name, *, trusted_writers=None):
-    return config.load_pool(
-        config.config_path(), name, colab=True, trusted_writers=trusted_writers
-    )
-
-
 def detect_auth(choice):
     if choice in ("adc", "oauth2"):
         return choice
@@ -60,7 +54,12 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.manual != bool(args.output):
         parser.error("Use --manual and --output together")
-    pool = load_pool(args.pool, trusted_writers=args.trusted_writer or None)
+    pool = config.load_pool(
+        config.config_path(),
+        args.pool,
+        colab=True,
+        trusted_writers=args.trusted_writer or None,
+    )
     if args.gpu:
         pool["gpu"] = True
     if args.workflow:
@@ -81,7 +80,8 @@ def main(argv):
                 )
                 source = (PACKAGE_ROOT / "worker.py").read_text()
                 jit = github.dispatch(pool, on_registered=registered.append)
-                json.dump({"pool": pool, "worker": source, "jit": jit}, out)
+                wire_pool = {k: v for k, v in pool.items() if k != "dockerfile"}
+                json.dump({"pool": wire_pool, "worker": source, "jit": jit}, out)
         except BaseException:
             if registered:
                 github.delete_runner(pool["repo"], registered[0])

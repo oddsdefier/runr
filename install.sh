@@ -142,7 +142,7 @@ PY
         src/runr/assets/{guard.nft,prepare-host.sh} \
         src/runr/assets/images/{general,browser}.Dockerfile \
         src/runr/permanent/{__init__,access,install,render}.py \
-        src/runr/permanent/assets/{access.sh,bootstrap.sh,browser.conf,browser.yaml,ci-control,ci-images.service,ci-images.timer,db.conf,db.yaml,enable-images.sh,general.conf,general.yaml,health.py.in,prepare-images.sh,supervisor.py.in,update.sh,verify.sh,worker.sh.in}; do
+        src/runr/permanent/assets/{access.sh,bootstrap.sh,browser.conf,browser.yaml,ci-control,ci-images.service,ci-images.timer,db.conf,db.yaml,general.conf,general.yaml,health.py.in,supervisor.py.in,update.sh,verify.sh,worker.sh.in}; do
         if [[ ! -s "$stage/source/$name" || -L "$stage/source/$name" ]]; then
             echo "Invalid runr archive entry: $name" >&2
             return 1

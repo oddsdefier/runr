@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import inspect
 import ipaddress
 import json
 import os
@@ -78,10 +77,6 @@ def offer(
         )
         context.load_cert_chain(pem, key)
         cert = pem.read_text()
-    assign_params = inspect.signature(assign).parameters
-    accepts_registered = "on_registered" in assign_params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in assign_params.values()
-    )
     with socket.socket() as server:
         server.bind((address, 0))
         server.listen(3)
@@ -121,14 +116,11 @@ def offer(
                             tls.sendall(b'{"ping":true}\n')
                             return tls.recv(1) == b"1"
 
-                        if accepts_registered:
-                            jit = assign(
-                                pool,
-                                alive=alive,
-                                on_registered=registered.append,
-                            )
-                        else:
-                            jit = assign(pool, alive=alive)
+                        jit = assign(
+                            pool,
+                            alive=alive,
+                            on_registered=registered.append,
+                        )
                         tls.sendall(json.dumps({"jit": jit}).encode() + b"\n")
             except BaseException as error:
                 if registered:

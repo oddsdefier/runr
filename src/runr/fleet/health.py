@@ -65,11 +65,11 @@ def evaluate_health(
 
     # 2. Unresolved worker ownership (> 5 minutes)
     unresolved: list[str] = []
-    for lease in store.expired_or_dead_leases(now=now):
+    for lease in store.expired_or_dead_leases(now=now, state=state):
         started = float(lease.get("started_at") or 0.0)
         if started == 0.0 or (now - started) > 300.0:
             unresolved.append(f"lease:{lease['lease_id']}({lease['member']})")
-    for name, info in store.orphaned_started_vms():
+    for name, info in store.orphaned_started_vms(state=state):
         started = float((info.get("started_by_fleet") or {}).get("started_at") or 0.0)
         if started == 0.0 or (now - started) > 300.0:
             unresolved.append(f"vm:{name}")
@@ -177,7 +177,7 @@ def evaluate_health(
         )
 
     # 7. Daily spending (> 80% of daily budget) and cost reconciliation drift
-    total_spend = store.daily_spend(day=day)
+    total_spend = store.daily_spend(day=day, state=state)
     daily_budget = fleet.defaults.max_daily_usd
     if daily_budget > 0 and (total_spend / daily_budget) >= 0.80:
         pct = round((total_spend / daily_budget) * 100.0, 1)
@@ -194,7 +194,7 @@ def evaluate_health(
     )
     cost_reconciliation: dict[str, dict[str, Any]] = {}
     for prov in providers:
-        recon = store.reconcile_cost(prov, day=day)
+        recon = store.reconcile_cost(prov, day=day, state=state)
         cost_reconciliation[prov] = recon
         delta = recon.get("provider_delta_usd")
         drift = recon.get("drift_usd")

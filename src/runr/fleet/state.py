@@ -11,7 +11,6 @@ import os
 import secrets
 import socket
 import sqlite3
-import stat
 import tempfile
 import threading
 import time
@@ -30,9 +29,6 @@ from runr.fleet.models import (
     redact,
 )
 
-MAX_EVENT_LOG_BYTES = 10 * 1024 * 1024
-MAX_EVENT_ROTATIONS = 3
-MAX_STATE_BYTES = 2 * 1024 * 1024
 EVENT_RETENTION_DAYS = 90
 
 _SCHEMA = """
@@ -106,7 +102,7 @@ def fleet_state_dir() -> Path:
 
 def has_sqlite_state(root: Path | None = None) -> bool:
     base = fleet_state_dir() if root is None else Path(root)
-    return (base / "fleet.db").exists() or (base / "state.json").exists()
+    return (base / "fleet.db").exists()
 
 
 class EmptyReadOnlyState:
@@ -119,12 +115,20 @@ class EmptyReadOnlyState:
         return False, ""
 
     def daily_spend(
-        self, *, provider: str | None = None, day: str | None = None
+        self,
+        *,
+        provider: str | None = None,
+        day: str | None = None,
+        state: dict[str, Any] | None = None,
     ) -> float:
         return 0.0
 
     def circuit_open_until(
-        self, member: str, *, now: float | None = None
+        self,
+        member: str,
+        *,
+        now: float | None = None,
+        state: dict[str, Any] | None = None,
     ) -> float | None:
         return None
 
@@ -133,10 +137,17 @@ class EmptyReadOnlyState:
     ) -> float | None:
         return None
 
-    def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
+    def expired_or_dead_leases(
+        self,
+        now: float | None = None,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         return []
 
-    def orphaned_started_vms(self) -> list[tuple[str, dict[str, Any]]]:
+    def orphaned_started_vms(
+        self, *, state: dict[str, Any] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
         return []
 
 
@@ -252,10 +263,14 @@ class FleetState(ABC):
     ) -> list[tuple[str]]: ...
 
     def reconcile_cost(
-        self, provider: str, *, day: str | None = None
+        self,
+        provider: str,
+        *,
+        day: str | None = None,
+        state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         bucket = _utc_day() if day is None else day
-        estimated = self.daily_spend(provider=provider, day=bucket)
+        estimated = self.daily_spend(provider=provider, day=bucket, state=state)
         balances = self._balance_snapshots(provider, bucket)
         if len(balances) < 2:
             return {
@@ -488,11 +503,15 @@ class FleetState(ABC):
         return opened
 
     def circuit_open_until(
-        self, member: str, *, now: float | None = None
+        self,
+        member: str,
+        *,
+        now: float | None = None,
+        state: dict[str, Any] | None = None,
     ) -> float | None:
         ts = time.time() if now is None else now
-        state = self.load()
-        circuit = state.get("members", {}).get(member, {}).get("circuit")
+        doc = self.load() if state is None else state
+        circuit = doc.get("members", {}).get(member, {}).get("circuit")
         if not isinstance(circuit, dict):
             return None
         open_until = float(circuit.get("open_until", 0.0))
@@ -515,11 +534,15 @@ class FleetState(ABC):
         return float(self.update(_mut))
 
     def daily_spend(
-        self, *, provider: str | None = None, day: str | None = None
+        self,
+        *,
+        provider: str | None = None,
+        day: str | None = None,
+        state: dict[str, Any] | None = None,
     ) -> float:
         bucket = _utc_day() if day is None else day
-        state = self.load()
-        spend = state.get("daily_spend", {}).get(bucket, {})
+        doc = self.load() if state is None else state
+        spend = doc.get("daily_spend", {}).get(bucket, {})
         if provider is None:
             return float(spend.get("_total", 0.0))
         return float(spend.get(provider, 0.0))
@@ -653,16 +676,21 @@ class FleetState(ABC):
 
 
 class FleetStore(FleetState):
-    """Durable SQLite WAL state + indexed telemetry + atomic state.json/events.jsonl mirrors."""
+    """Durable SQLite WAL state and indexed telemetry store."""
 
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.root = fleet_state_dir() if root is None else Path(root)
+        self._clock = clock
         self._lock = threading.RLock()
         self._ensure_dir()
         with self._lock, self.flock("state-io", blocking=True):
             with self._connect() as conn:
                 conn.executescript(_SCHEMA)
-                self._sync_from_legacy_json(conn)
 
     def _ensure_dir(self) -> None:
         parent = self.root.parent
@@ -677,14 +705,6 @@ class FleetStore(FleetState):
     @property
     def db_path(self) -> Path:
         return self.root / "fleet.db"
-
-    @property
-    def state_path(self) -> Path:
-        return self.root / "state.json"
-
-    @property
-    def events_path(self) -> Path:
-        return self.root / "events.jsonl"
 
     def _check_no_symlinks(self) -> None:
         for suffix in ("", "-wal", "-shm"):
@@ -756,33 +776,6 @@ class FleetStore(FleetState):
             (key, json.dumps(value)),
         )
 
-    def _read_legacy_json(self) -> tuple[dict[str, Any], int] | None:
-        if not self.state_path.exists():
-            return None
-        fd = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
-                raise PermanentError(f"Invalid fleet state file: {self.state_path}")
-            raw = stream.read(MAX_STATE_BYTES + 1)
-            mtime_ns = info.st_mtime_ns
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            raise PermanentError(f"Malformed fleet state: {self.state_path}") from None
-        if (
-            not isinstance(data, dict)
-            or data.get("version") != 1
-            or any(
-                not isinstance(data.get(k, {}), dict)
-                for k in ("leases", "members", "daily_spend")
-            )
-        ):
-            raise PermanentError(f"Invalid fleet state: {self.state_path}")
-        merged = _empty_state()
-        merged.update(data)
-        return merged, mtime_ns
-
     def _write_state_to_db(
         self, conn: sqlite3.Connection, state: dict[str, Any]
     ) -> None:
@@ -841,55 +834,8 @@ class FleetStore(FleetState):
             state["daily_spend"].setdefault(day, {})[provider] = float(usd)
         return state
 
-    def _sync_from_legacy_json(self, conn: sqlite3.Connection) -> None:
-        if not self.state_path.exists():
-            return
-        recorded_mtime = self._get_meta(conn, "state_json_mtime_ns")
-        try:
-            st = os.lstat(self.state_path)
-        except OSError:
-            return
-        if stat.S_ISLNK(st.st_mode):
-            raise PermanentError(f"Refusing symlinked fleet state: {self.state_path}")
-        if recorded_mtime == st.st_mtime_ns:
-            return
-        loaded = self._read_legacy_json()
-        if loaded is None:
-            return
-        state, mtime_ns = loaded
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._write_state_to_db(conn, state)
-            self._set_meta(conn, "state_json_mtime_ns", mtime_ns)
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-
-    def _write_json_mirror(
-        self, conn: sqlite3.Connection, state: dict[str, Any]
-    ) -> None:
-        self._ensure_dir()
-        if self.state_path.is_symlink():
-            raise PermanentError(f"Refusing symlinked fleet state: {self.state_path}")
-        payload = json.dumps(state, indent=2, sort_keys=True).encode("utf-8") + b"\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".state.", dir=self.root)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, self.state_path)
-            st = os.lstat(self.state_path)
-            self._set_meta(conn, "state_json_mtime_ns", st.st_mtime_ns)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-
     def load(self) -> dict[str, Any]:
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
-            self._sync_from_legacy_json(conn)
             return self._read_state_from_db(conn)
 
     def _assert_fence_unlocked(
@@ -903,12 +849,17 @@ class FleetStore(FleetState):
             return
         meta_token = int(self._get_meta(conn, "fence_token", 0) or 0)
         row = conn.execute(
-            "SELECT leader_id, fence_token FROM leader_leases WHERE scope = ?",
+            "SELECT leader_id, fence_token, expires_at FROM leader_leases WHERE scope = ?",
             (scope,),
         ).fetchone()
         leader_token = int(row[1]) if row is not None else 0
         current = max(meta_token, leader_token)
-        if row is None or require_fence_token != current or leader_token != current:
+        if (
+            row is None
+            or require_fence_token != current
+            or leader_token != current
+            or float(row[2]) <= self._clock()
+        ):
             raise StaleLeaderError(
                 f"Stale controller fence token {require_fence_token} (active: {current})"
             )
@@ -921,7 +872,7 @@ class FleetStore(FleetState):
         ttl_seconds: float = 60.0,
         now: float | None = None,
     ) -> LeaderLease:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         lid = leader_id or f"{socket.gethostname()}:{os.getpid()}"
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -931,7 +882,7 @@ class FleetStore(FleetState):
                     "FROM leader_leases WHERE scope = ?",
                     (scope,),
                 ).fetchone()
-                if row is not None and float(row[3]) > ts and str(row[0]) != lid:
+                if row is not None and float(row[3]) > ts:
                     raise StaleLeaderError(
                         f"Leadership for {scope!r} is held by {row[0]!r}"
                     )
@@ -970,19 +921,21 @@ class FleetStore(FleetState):
         ttl_seconds: float = 60.0,
         now: float | None = None,
     ) -> LeaderLease:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         expires_at = ts + float(ttl_seconds)
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
-                    "SELECT leader_id, fence_token, acquired_at FROM leader_leases WHERE scope = ?",
+                    "SELECT leader_id, fence_token, acquired_at, expires_at "
+                    "FROM leader_leases WHERE scope = ?",
                     (scope,),
                 ).fetchone()
                 if (
                     row is None
                     or str(row[0]) != leader_id
                     or int(row[1]) != fence_token
+                    or float(row[3]) <= ts
                 ):
                     raise StaleLeaderError(
                         f"Lost leadership for {scope!r} (token {fence_token})"
@@ -1027,7 +980,7 @@ class FleetStore(FleetState):
     def current_leader(
         self, scope: str = "fleet-drain", *, now: float | None = None
     ) -> LeaderLease | None:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             row = conn.execute(
                 "SELECT leader_id, fence_token, acquired_at, expires_at "
@@ -1051,14 +1004,13 @@ class FleetStore(FleetState):
         require_fence_token: int | None = None,
     ) -> Any:
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
-            self._sync_from_legacy_json(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_fence_unlocked(conn, require_fence_token)
                 state = self._read_state_from_db(conn)
                 result = fn(state)
                 self._write_state_to_db(conn, state)
-                self._write_json_mirror(conn, state)
+                self._assert_fence_unlocked(conn, require_fence_token)
                 conn.execute("COMMIT")
                 return result
             except BaseException:
@@ -1075,20 +1027,6 @@ class FleetStore(FleetState):
             src.backup(dst)
         return Path(destination)
 
-    def acquire_fence_token(self, controller_id: str | None = None) -> int:
-        cid = controller_id or f"{socket.gethostname()}:{os.getpid()}"
-        with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                token = int(self._get_meta(conn, "fence_token", 0) or 0) + 1
-                self._set_meta(conn, "fence_token", token)
-                self._set_meta(conn, "controller_id", cid)
-                conn.execute("COMMIT")
-                return token
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-
     def current_fence_token(self) -> int:
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             return int(self._get_meta(conn, "fence_token", 0) or 0)
@@ -1100,7 +1038,8 @@ class FleetStore(FleetState):
         pid: int | None = None,
         now: float | None = None,
     ) -> None:
-        payload = _heartbeat_payload(run_id, pid=pid, now=now)
+        ts = self._clock() if now is None else now
+        payload = _heartbeat_payload(run_id, pid=pid, now=ts)
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1136,7 +1075,7 @@ class FleetStore(FleetState):
     def provider_cooldown_until(
         self, provider: str, *, now: float | None = None
     ) -> float | None:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             row = conn.execute(
                 "SELECT until_epoch FROM provider_cooldowns WHERE provider = ?",
@@ -1155,7 +1094,7 @@ class FleetStore(FleetState):
         day: str | None = None,
         now: float | None = None,
     ) -> None:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         bucket = _utc_day(ts) if day is None else day
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1178,21 +1117,28 @@ class FleetStore(FleetState):
             ).fetchall()
         return [float(r[0]) for r in rows]
 
-    def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
-        ts = time.time() if now is None else now
-        state = self.load()
+    def expired_or_dead_leases(
+        self,
+        now: float | None = None,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = self._clock() if now is None else now
+        doc = self.load() if state is None else state
         stale = []
-        for lease in state.get("leases", {}).values():
+        for lease in doc.get("leases", {}).values():
             pid = lease.get("pid")
             expires_at = float(lease.get("expires_at", 0))
             if (isinstance(pid, int) and not _pid_alive(pid)) or ts >= expires_at:
                 stale.append(dict(lease))
         return stale
 
-    def orphaned_started_vms(self) -> list[tuple[str, dict[str, Any]]]:
-        state = self.load()
+    def orphaned_started_vms(
+        self, *, state: dict[str, Any] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        doc = self.load() if state is None else state
         orphans = []
-        for member, info in state.get("members", {}).items():
+        for member, info in doc.get("members", {}).items():
             started = info.get("started_by_fleet")
             if isinstance(started, dict):
                 pid = started.get("pid")
@@ -1200,57 +1146,32 @@ class FleetStore(FleetState):
                     orphans.append((member, dict(info)))
         return orphans
 
-    def _rotate_events_if_needed(self) -> None:
-        if not self.events_path.exists():
-            return
-        if self.events_path.is_symlink():
-            raise PermanentError(f"Refusing symlinked events log: {self.events_path}")
-        if self.events_path.stat().st_size < MAX_EVENT_LOG_BYTES:
-            return
-        for idx in range(MAX_EVENT_ROTATIONS, 0, -1):
-            src = (
-                self.events_path if idx == 1 else self.root / f"events.jsonl.{idx - 1}"
-            )
-            dst = self.root / f"events.jsonl.{idx}"
-            if src.exists() and not src.is_symlink():
-                os.replace(src, dst)
-
     def _write_event(self, record: dict[str, Any], payload: str) -> None:
         epoch = record["epoch"]
-        with self._lock, self.flock("events-io", blocking=True):
-            self._ensure_dir()
-            with self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    conn.execute(
-                        "INSERT INTO events(epoch, ts, level, event, run_id, entry_point, provider, member, data_json) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            epoch,
-                            record["ts"],
-                            record["level"],
-                            record["event"],
-                            record["run_id"],
-                            record["entry_point"],
-                            record.get("provider"),
-                            record.get("member"),
-                            payload,
-                        ),
-                    )
-                    cutoff = epoch - EVENT_RETENTION_DAYS * 86400.0
-                    conn.execute("DELETE FROM events WHERE epoch < ?", (cutoff,))
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-            self._rotate_events_if_needed()
-            fd = os.open(
-                self.events_path,
-                os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
-                0o600,
-            )
-            with os.fdopen(fd, "a", encoding="utf-8") as stream:
-                stream.write(payload + "\n")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO events(epoch, ts, level, event, run_id, entry_point, provider, member, data_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        epoch,
+                        record["ts"],
+                        record["level"],
+                        record["event"],
+                        record["run_id"],
+                        record["entry_point"],
+                        record.get("provider"),
+                        record.get("member"),
+                        payload,
+                    ),
+                )
+                cutoff = epoch - EVENT_RETENTION_DAYS * 86400.0
+                conn.execute("DELETE FROM events WHERE epoch < ?", (cutoff,))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def _fetch_event_rows(
         self, cutoff: float, *, event: str | None = None

@@ -110,12 +110,10 @@ class GitHubAppAuth:
         config: GitHubAppConfig,
         *,
         http_post: Callable[..., dict[str, Any]] = _post_installation_token,
-        command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
         self._http_post = http_post
-        self._command = command
         self._clock = clock
         self._lock = threading.Lock()
         self._cached_token: str | None = None
@@ -153,7 +151,7 @@ class GitHubAppAuth:
         )
         signing_input = f"{header}.{payload}".encode("ascii")
         try:
-            res = self._command(
+            res = subprocess.run(
                 ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
                 input=signing_input,
                 capture_output=True,

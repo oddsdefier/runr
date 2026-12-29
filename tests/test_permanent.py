@@ -549,3 +549,77 @@ assert check({'status': 'offline', 'busy': False})
     def test_matching_peers_handles_null_peer_map(self):
         with patch.object(setup, "command", return_value='{"Peer": null}'):
             self.assertEqual(setup.matching_peers("runner-02"), [])
+
+    def test_prepare_reuses_verified_controller_dir_guard(self):
+        peer = {
+            "ID": "n1",
+            "DNSName": "runner-02.example.ts.net.",
+            "TailscaleIPs": ["100.100.20.30"],
+            "Online": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            a = setup.arguments(
+                [
+                    "--bootstrap",
+                    "ubuntu@203.0.113.8",
+                    "--host",
+                    "runner-02",
+                    "--repo",
+                    "team/widget",
+                ]
+            )
+            # 1. Symlinked parent (~/.local/share) is refused.
+            real_share = home / "real-share"
+            real_share.mkdir()
+            (home / ".local").mkdir()
+            (home / ".local/share").symlink_to(real_share)
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                self.assertRaises(SystemExit),
+            ):
+                setup.prepare(a, home / ".local/share/runr/runner-02")
+
+            # Replace symlink with real directory for remaining checks.
+            (home / ".local/share").unlink()
+            base = home / ".local/share/runr/runner-02"
+            base.mkdir(parents=True)
+
+            # 2. Symlinked target file inside controller dir is refused.
+            real_target = home / "target"
+            real_target.write_text("ciworker@runner-02 100.100.20.30 team/widget\n")
+            (base / "target").symlink_to(real_target)
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                self.assertRaises(SystemExit),
+            ):
+                setup.prepare(a, base)
+
+            # 3. Mismatched user is refused.
+            (base / "target").unlink()
+            (base / "target").write_text("user@runner-02 100.100.20.30 team/widget\n")
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                self.assertRaises(SystemExit),
+            ):
+                setup.prepare(a, base)
+
+            # 4. Case-insensitive repo match succeeds and sets a.resume_ip.
+            (base / "target").write_text(
+                "ciworker@runner-02 100.100.20.30 Team/Widget\n"
+            )
+            with (
+                patch("pathlib.Path.home", return_value=home),
+                patch.object(
+                    setup,
+                    "command",
+                    side_effect=[
+                        json.dumps({"Peer": {"one": peer}}),
+                        "100.100.20.30",
+                        json.dumps({"Peer": {"one": peer}}),
+                    ],
+                ),
+                patch.object(setup, "stage"),
+            ):
+                setup.prepare(a, base)
+            self.assertEqual(a.resume_ip, "100.100.20.30")

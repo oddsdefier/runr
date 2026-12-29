@@ -112,6 +112,8 @@ class CompetingControllers(unittest.TestCase):
             )
         self.assertEqual(len(winners), 1)
         winner = winners[0]
+        with self.assertRaises(StaleLeaderError):
+            self.a.acquire_leader(leader_id=winner.leader_id)
         self.release()
         with self.assertRaises(StaleLeaderError):
             self.a.update(lambda doc: None, require_fence_token=winner.fence_token)
@@ -120,9 +122,48 @@ class CompetingControllers(unittest.TestCase):
             self.a.renew_leader(leader_id="old", fence_token=expired.fence_token)
         with self.assertRaises(StaleLeaderError):
             self.a.update(lambda doc: None, require_fence_token=expired.fence_token)
-        self.assertGreater(
-            self.b.acquire_leader(leader_id="new").fence_token, expired.fence_token
+        new_leader = self.b.acquire_leader(leader_id="new")
+        self.assertGreater(new_leader.fence_token, expired.fence_token)
+        with self.assertRaises(StaleLeaderError):
+            self.a.upsert_lease(
+                dict(
+                    lease_id="dup1",
+                    member="vm",
+                    provider="ssh",
+                    target="build",
+                    repo="alex/widget",
+                    container_name="runr-dup1",
+                    pid=1,
+                    expires_at=time.time() + 500,
+                ),
+                require_fence_token=expired.fence_token,
+            )
+        self.b.upsert_lease(
+            dict(
+                lease_id="ok2",
+                member="vm",
+                provider="ssh",
+                target="build",
+                repo="alex/widget",
+                container_name="runr-ok2",
+                pid=2,
+                expires_at=time.time() + 500,
+            ),
+            require_fence_token=new_leader.fence_token,
         )
+        self.assertIn("ok2", self.b.load()["leases"])
+        self.assertNotIn("dup1", self.b.load()["leases"])
+
+    def test_postgres_creates_expected_indexes(self):
+        with self.a._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")
+            names = {row[0] for row in cur.fetchall()}
+        for expected in (
+            "idx_fleet_balance_provider_day",
+            "idx_fleet_events_epoch",
+            "idx_fleet_events_name_epoch",
+        ):
+            self.assertIn(expected, names)
 
     def test_concurrent_update_preserves_emergency_pause(self):
         self.a.set_paused(False)

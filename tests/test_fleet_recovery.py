@@ -355,6 +355,7 @@ table inet ci_guard {
         )
         pool = load_pool(self.root / "pools.json", "alex/widget")
         now = [1000.0]
+        store = FleetStore(self.root / "state-clock", clock=lambda: now[0])
         provider = Mock()
         provider.start.return_value = StartResult(
             member="vm", provider="ssh", state="running", started_by_us=True
@@ -366,10 +367,10 @@ table inet ci_guard {
 
         def run_job(*args, **kwargs):
             takeover = now[0] + 120.0
-            new_leader = self.store.acquire_leader(
+            new_leader = store.acquire_leader(
                 "fleet-drain", leader_id="new-ctrl", ttl_seconds=60.0, now=takeover
             )
-            self.store.record_vm_started(
+            store.record_vm_started(
                 "vm",
                 "ssh",
                 "new-run",
@@ -383,7 +384,7 @@ table inet ci_guard {
         provider.execute_job.side_effect = run_job
         coord = FleetCoordinator(
             load_fleet(self.path),
-            self.store,
+            store,
             providers={"ssh": provider},
             queue_fn=lambda p: [19],
             authorize_fn=Mock(),
@@ -396,7 +397,7 @@ table inet ci_guard {
         provider.stop.assert_not_called()
         self.assertEqual(report["stopped_members"], [])
         self.assertEqual(
-            self.store.load()["members"]["vm"]["started_by_fleet"]["run_id"], "new-run"
+            store.load()["members"]["vm"]["started_by_fleet"]["run_id"], "new-run"
         )
 
     def test_failed_docker_inspection_reports_inventory_error(self):

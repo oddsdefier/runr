@@ -220,7 +220,7 @@ class SecurityHardening(unittest.TestCase):
                 "127.0.0.1",
                 self.pool,
                 publish,
-                lambda pool, alive: "FAKE_JIT",
+                lambda pool, alive, on_registered=None: "FAKE_JIT",
                 30,
             )
             self.assertTrue(published.wait(4))

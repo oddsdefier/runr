@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Supervise one permanent GitHub Actions worker role over Tailscale SSH."""
 
+import importlib.util
 import json
 import re
 import secrets
@@ -8,9 +9,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import importlib.util
 
 _health_spec = importlib.util.spec_from_file_location(
     "runner_health", Path(__file__).resolve().parent / "runner-health.py"

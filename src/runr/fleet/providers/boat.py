@@ -266,14 +266,11 @@ def _classify_boat_cli_error(stdout: str, stderr: str, returncode: int) -> Excep
 def _run_boat_json(
     args: list[str],
     *,
-    api_url: str | None = None,
     org: str | None = None,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
     timeout: int = 120,
 ) -> dict[str, Any]:
-    cmd = ["boat", "--json", "--no-update"]
-    if api_url:
-        cmd.extend(["--api-url", api_url])
+    cmd = ["boat", "--json", "--no-update", "--api-url", DEFAULT_BOAT_API_URL]
     if org:
         cmd.extend(["--org", org])
     cmd.extend(args)
@@ -386,7 +383,7 @@ class BoatProvider(DockerProvider):
         self._http_post = http_post
         self._sleep = sleep
         self._clock = clock
-        self._quota_cache: tuple[float, QuotaSnapshot] | None = None
+        self._quota_cache: dict[str | None, tuple[float, QuotaSnapshot]] = {}
 
     def _org(self, member: MemberSpec) -> str | None:
         return member.settings.get("org") or self.config.settings.get("org")
@@ -413,11 +410,15 @@ class BoatProvider(DockerProvider):
                 ):
                     raise AuthError(f"Invalid Boat config file: {cfg_path}")
                 raw = stream.read(MAX_BOAT_CONFIG_BYTES + 1)
+                if len(raw) > MAX_BOAT_CONFIG_BYTES:
+                    raise AuthError(
+                        f"Boat config file exceeds safety limit: {cfg_path}"
+                    )
         except OSError as err:
             raise AuthError(f"Cannot read Boat config {cfg_path}: {err}") from None
         try:
             data = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
+        except (UnicodeDecodeError, json.JSONDecodeError):
             raise AuthError(f"Corrupt Boat config JSON: {cfg_path}") from None
         token = str(data.get("token") or "").strip()
         if not token:
@@ -449,7 +450,6 @@ class BoatProvider(DockerProvider):
         sid = sandbox_id or member.target
         data = _run_boat_json(
             ["info", sid],
-            api_url=DEFAULT_BOAT_API_URL,
             org=self._org(member),
             command=self._command,
             timeout=30,
@@ -504,17 +504,18 @@ class BoatProvider(DockerProvider):
 
     def quota(self, member: MemberSpec) -> QuotaSnapshot:
         now = self._clock()
-        if self._quota_cache is not None and (now - self._quota_cache[0]) < 10.0:
-            return self._quota_cache[1]
+        org = self._org(member)
+        cached = self._quota_cache.get(org)
+        if cached is not None and (now - cached[0]) < 10.0:
+            return cached[1]
         data = _run_boat_json(
             ["limits"],
-            api_url=DEFAULT_BOAT_API_URL,
-            org=self._org(member),
+            org=org,
             command=self._command,
             timeout=20,
         )
         snap = _parse_boat_limits(data)
-        self._quota_cache = (now, snap)
+        self._quota_cache[org] = (now, snap)
         return snap
 
     def start(
@@ -585,10 +586,9 @@ class BoatProvider(DockerProvider):
         if member.settings.get("fail_fast") or self.config.settings.get("fail_fast"):
             resume_args.append("--fail-fast")
         before_start()
-        self._quota_cache = None
+        self._quota_cache.pop(self._org(member), None)
         res = _run_boat_json(
             resume_args,
-            api_url=DEFAULT_BOAT_API_URL,
             org=self._org(member),
             command=self._command,
             timeout=180,
@@ -754,10 +754,9 @@ class BoatProvider(DockerProvider):
         if force:
             args.append("--force")
         if state != "stopping":
-            self._quota_cache = None
+            self._quota_cache.pop(self._org(member), None)
             _run_boat_json(
                 args,
-                api_url=DEFAULT_BOAT_API_URL,
                 org=self._org(member),
                 command=self._command,
                 timeout=120,
