@@ -34,56 +34,85 @@ def worker_sha256():
     return hashlib.sha256((ROOT / "src/runr/worker.py").read_bytes()).hexdigest()
 
 
-def check_local(pins):
-    errors = []
-
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    if pyproject["project"]["version"] != pins["app_version"]:
-        errors.append(
-            f"pyproject.toml version {pyproject['project']['version']!r} != pins.json {pins['app_version']!r}"
-        )
-
-    init_text = (ROOT / "src/runr/__init__.py").read_text()
-    if f'__version__ = "{pins["app_version"]}"' not in init_text:
-        errors.append("src/runr/__init__.py __version__ does not match pins.json")
-
-    worker_text = (ROOT / "src/runr/worker.py").read_text()
+def _pin_rules(pins):
+    app = pins["app_version"]
     runner = pins["actions_runner"]
-    if f'VERSION = "{runner["version"]}"' not in worker_text:
-        errors.append("src/runr/worker.py VERSION does not match pins.json")
-    for arch, digest in runner["sha256"].items():
-        if digest not in worker_text:
-            errors.append(f"src/runr/worker.py missing {arch} digest from pins.json")
+    return (
+        (
+            "pyproject.toml",
+            r'^version = "[^"]+"$',
+            f'version = "{app}"',
+            "pyproject.toml version",
+        ),
+        (
+            "src/runr/__init__.py",
+            r'^__version__ = "[^"]+"$',
+            f'__version__ = "{app}"',
+            "src/runr/__init__.py __version__",
+        ),
+        (
+            "src/runr/worker.py",
+            r'^VERSION = "[^"]+"$',
+            f'VERSION = "{runner["version"]}"',
+            "src/runr/worker.py VERSION",
+        ),
+        (
+            "src/runr/worker.py",
+            r'("x86_64": \(\s*"x64",\s*")[0-9a-f]{64}(")',
+            rf"\g<1>{runner['sha256']['x86_64']}\g<2>",
+            "src/runr/worker.py x86_64 digest",
+        ),
+        (
+            "src/runr/worker.py",
+            r'("aarch64": \(\s*"arm64",\s*")[0-9a-f]{64}(")',
+            rf"\g<1>{runner['sha256']['aarch64']}\g<2>",
+            "src/runr/worker.py aarch64 digest",
+        ),
+        (
+            "src/runr/assets/prepare-host.sh",
+            r'echo "[0-9a-f]{64}  \$key_pending"',
+            f'echo "{pins["docker_gpg_sha256"]}  $key_pending"',
+            "prepare-host.sh docker_gpg_sha256",
+        ),
+        (
+            "src/runr/permanent/assets/bootstrap.sh",
+            r'echo "[0-9a-f]{64}  /etc/apt/keyrings/ci-docker\.asc\.pending"',
+            f'echo "{pins["docker_gpg_sha256"]}  /etc/apt/keyrings/ci-docker.asc.pending"',
+            "bootstrap.sh docker_gpg_sha256",
+        ),
+        (
+            "src/runr/permanent/assets/bootstrap.sh",
+            r'echo "[0-9a-f]{64}  /etc/apt/keyrings/ci-tailscale\.gpg\.pending"',
+            f'echo "{pins["tailscale_gpg_sha256"]}  /etc/apt/keyrings/ci-tailscale.gpg.pending"',
+            "bootstrap.sh tailscale_gpg_sha256",
+        ),
+        (
+            "src/runr/permanent/assets/db.yaml",
+            r"image: docker@sha256:[0-9a-f]{64}",
+            f"image: {pins['dind_rootless_image']}",
+            "db.yaml dind_rootless_image",
+        ),
+        (
+            "colab/README.md",
+            r"google-colab-cli==[0-9A-Za-z._-]+",
+            f"google-colab-cli=={pins['colab_cli_version']}",
+            "colab/README.md colab_cli_version",
+        ),
+    )
 
-    prepare_text = (ROOT / "src/runr/assets/prepare-host.sh").read_text()
-    if pins["docker_gpg_sha256"] not in prepare_text:
-        errors.append("prepare-host.sh docker_gpg_sha256 mismatch")
 
-    bootstrap_text = (ROOT / "src/runr/permanent/assets/bootstrap.sh").read_text()
-    if pins["docker_gpg_sha256"] not in bootstrap_text:
-        errors.append("bootstrap.sh docker_gpg_sha256 mismatch")
-    if pins["tailscale_gpg_sha256"] not in bootstrap_text:
-        errors.append("bootstrap.sh tailscale_gpg_sha256 mismatch")
-
-    db_text = (ROOT / "src/runr/permanent/assets/db.yaml").read_text()
-    if f"image: {pins['dind_rootless_image']}" not in db_text:
-        errors.append("db.yaml dind_rootless_image mismatch")
-
-    colab_readme = (ROOT / "colab/README.md").read_text()
-    if f"google-colab-cli=={pins['colab_cli_version']}" not in colab_readme:
-        errors.append("colab/README.md colab_cli_version mismatch")
-
-    expected_worker = worker_sha256()
-    notebook = (ROOT / "colab/Colab.ipynb").read_text()
-    if expected_worker not in notebook:
-        errors.append(
-            f"colab/Colab.ipynb worker.py SHA-256 stale (expected {expected_worker})"
-        )
-
-    return errors
+def _notebook_rule():
+    digest = worker_sha256()
+    return (
+        "colab/Colab.ipynb",
+        r"!= '[0-9a-f]{64}':",
+        f"!= '{digest}':",
+        f"colab/Colab.ipynb worker.py SHA-256 (expected {digest})",
+    )
 
 
-def _replace_one(path, pattern, replacement):
+def _apply_rule(rel_path, pattern, replacement):
+    path = ROOT / rel_path
     text = path.read_text()
     updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
     if count != 1:
@@ -92,65 +121,36 @@ def _replace_one(path, pattern, replacement):
         path.write_text(updated)
 
 
+def _check_rule(rel_path, pattern, replacement, label):
+    path = ROOT / rel_path
+    text = path.read_text()
+    updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        return f"{label} pattern missing in {rel_path}"
+    if updated != text:
+        return f"{label} does not match pins.json"
+    return None
+
+
+def check_local(pins):
+    errors = []
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    if pyproject["project"]["version"] != pins["app_version"]:
+        errors.append(
+            f"pyproject.toml version {pyproject['project']['version']!r} != pins.json {pins['app_version']!r}"
+        )
+    for rule in (*_pin_rules(pins), _notebook_rule()):
+        err = _check_rule(*rule)
+        if err:
+            errors.append(err)
+    return errors
+
+
 def apply_local(pins):
-    app = pins["app_version"]
-    runner = pins["actions_runner"]
-    _replace_one(
-        ROOT / "pyproject.toml",
-        r'^version = "[^"]+"$',
-        f'version = "{app}"',
-    )
-    _replace_one(
-        ROOT / "src/runr/__init__.py",
-        r'^__version__ = "[^"]+"$',
-        f'__version__ = "{app}"',
-    )
-    _replace_one(
-        ROOT / "src/runr/worker.py",
-        r'^VERSION = "[^"]+"$',
-        f'VERSION = "{runner["version"]}"',
-    )
-    _replace_one(
-        ROOT / "src/runr/worker.py",
-        r'("x86_64": \(\s*"x64",\s*")[0-9a-f]{64}(")',
-        rf"\g<1>{runner['sha256']['x86_64']}\g<2>",
-    )
-    _replace_one(
-        ROOT / "src/runr/worker.py",
-        r'("aarch64": \(\s*"arm64",\s*")[0-9a-f]{64}(")',
-        rf"\g<1>{runner['sha256']['aarch64']}\g<2>",
-    )
-    _replace_one(
-        ROOT / "src/runr/assets/prepare-host.sh",
-        r'echo "[0-9a-f]{64}  \$key_pending"',
-        f'echo "{pins["docker_gpg_sha256"]}  $key_pending"',
-    )
-    _replace_one(
-        ROOT / "src/runr/permanent/assets/bootstrap.sh",
-        r'echo "[0-9a-f]{64}  /etc/apt/keyrings/ci-docker\.asc\.pending"',
-        f'echo "{pins["docker_gpg_sha256"]}  /etc/apt/keyrings/ci-docker.asc.pending"',
-    )
-    _replace_one(
-        ROOT / "src/runr/permanent/assets/bootstrap.sh",
-        r'echo "[0-9a-f]{64}  /etc/apt/keyrings/ci-tailscale\.gpg\.pending"',
-        f'echo "{pins["tailscale_gpg_sha256"]}  /etc/apt/keyrings/ci-tailscale.gpg.pending"',
-    )
-    _replace_one(
-        ROOT / "src/runr/permanent/assets/db.yaml",
-        r"image: docker@sha256:[0-9a-f]{64}",
-        f"image: {pins['dind_rootless_image']}",
-    )
-    _replace_one(
-        ROOT / "colab/README.md",
-        r"google-colab-cli==[0-9A-Za-z._-]+",
-        f"google-colab-cli=={pins['colab_cli_version']}",
-    )
-    digest = worker_sha256()
-    _replace_one(
-        ROOT / "colab/Colab.ipynb",
-        r"!= '[0-9a-f]{64}':",
-        f"!= '{digest}':",
-    )
+    for rel_path, pattern, replacement, _ in _pin_rules(pins):
+        _apply_rule(rel_path, pattern, replacement)
+    rel_path, pattern, replacement, _ = _notebook_rule()
+    _apply_rule(rel_path, pattern, replacement)
 
 
 def _fetch_sha256(url):

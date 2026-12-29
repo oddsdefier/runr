@@ -16,6 +16,7 @@ src/runr/
   invite.py      One-time Tailscale TLS invitation server
   colab.py       Google Colab automation and manual handoff
   lock.py        Per-pool and per-host advisory file locks
+  safety.py      Shared file I/O, atomic writes, locks, redaction, time, HTTPS
   worker.py      Standalone stdlib-only worker (no runr.* imports)
   assets/        guard.nft, prepare-host.sh, general and browser Dockerfiles
   fleet/         Multi-provider fleet orchestration, HA state, recovery, and CLI

@@ -1,13 +1,13 @@
 import subprocess
 import unittest
 
-from runr.permanent import access
+from runr.permanent import install as permanent_install
 
 
 class Access(unittest.TestCase):
     def test_phases(self):
         calls = []
-        access.secure("ubuntu@203.0.113.8", "100.80.1.2", calls.append)
+        permanent_install.secure("ubuntu@203.0.113.8", "100.80.1.2", calls.append)
         self.assertEqual(
             [c[-1].split()[-2] for c in calls], ["prepare", "confirm", "verify"]
         )
@@ -26,6 +26,6 @@ class Access(unittest.TestCase):
                 raise ConnectionError
 
         with self.assertRaises(ConnectionError):
-            access.secure("root@203.0.113.8", "100.80.1.2", run)
+            permanent_install.secure("root@203.0.113.8", "100.80.1.2", run)
         self.assertEqual(len(calls), 2)
         self.assertIn("--on-active=180s", calls[0][-1])

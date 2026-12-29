@@ -13,8 +13,10 @@ import time
 from pathlib import Path
 
 from runr import config, github, safety, trust, worker
-from runr.permanent import PERMANENT_ASSETS, access
-from runr.permanent.render import render
+from runr.permanent import PERMANENT_ASSETS
+from runr.permanent.render import bundle, render, worker_script
+
+__all__ = ["bundle", "render", "worker_script", "tail_admin", "secure", "main"]
 
 
 class Once(argparse.Action):
@@ -133,7 +135,7 @@ def arguments(argv=None):
             or public.is_link_local
             or public.is_multicast
             or public.is_unspecified
-            or public in ipaddress.ip_network("100.64.0.0/10")
+            or safety.is_tailnet_ip(public)
         ):
             parser.error("use the VPS provider address")
         a.user = "ciworker"
@@ -182,6 +184,13 @@ def diff_bundle(folder, files):
     return {"added": added, "removed": removed, "changed": changed}
 
 
+def _write_bundle_files(root, files):
+    for name, content in files.items():
+        path = Path(root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
 def stage(folder, files):
     if folder.is_symlink():
         sys.exit(f"refusing symlink {folder}")
@@ -195,10 +204,7 @@ def stage(folder, files):
         return
     folder.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder.parent) as temp:
-        for name, content in files.items():
-            path = Path(temp) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+        _write_bundle_files(temp, files)
         Path(temp).rename(folder)
     print(f"Created {folder}")
 
@@ -208,15 +214,25 @@ def command(argv, **kwargs):
     return subprocess.check_output(argv, **kwargs).strip()
 
 
-def worker_script(files):
-    lines = []
-    for name, data in files.items():
-        if name.startswith("worker/") or name == "target":
-            lines.append(
-                f"cat > \"$stage/{Path(name).name}\" <<'CI_EOF'\n{data.rstrip()}\nCI_EOF"
-            )
-    script = (PERMANENT_ASSETS / "worker.sh.in").read_text()
-    return script.replace("# BUNDLE", "\n".join(lines))
+def tail_admin(login, ip, remote):
+    user = login.split("@")[0]
+    return [
+        "tailscale",
+        "ssh",
+        f"{user}@{ip}",
+        ("" if user == "root" else "sudo -n ") + remote,
+    ]
+
+
+def secure(login, ip, run):
+    """Restrict fresh VPS SSH only after an independent administrative session works."""
+    script = shlex.quote(
+        (PERMANENT_ASSETS / "access.sh")
+        .read_text()
+        .replace("# VERIFY_SCRIPT", (PERMANENT_ASSETS / "verify.sh").read_text())
+    )
+    for phase in ("prepare", "confirm", "verify"):
+        run(tail_admin(login, ip, f"bash -c {script} -- {phase} {ip}"))
 
 
 def matching_peers(host):
@@ -228,7 +244,7 @@ def matching_peers(host):
 
 def provider_ssh(a, remote):
     if getattr(a, "resume_ip", None):
-        return access.tail_admin(a.bootstrap, a.resume_ip, remote)
+        return tail_admin(a.bootstrap, a.resume_ip, remote)
     admin, address = a.bootstrap.split("@")
     if admin != "root":
         remote = "sudo -n " + remote
@@ -246,14 +262,6 @@ def provider_ssh(a, remote):
         a.bootstrap,
         remote,
     ]
-
-
-def bundle(a):
-    files = render(a)
-    files["install-worker.sh"] = worker_script(files)
-    if a.bootstrap:
-        files["bootstrap.sh"] = (PERMANENT_ASSETS / "bootstrap.sh").read_text()
-    return files
 
 
 def read_auth_key(path):
@@ -428,7 +436,7 @@ def wait_for_health(a, base, action_word):
         time.sleep(5)
 
 
-def install(a):
+def _preflight(a):
     for project in sorted(set(a.roles.values())):
         check_repo(project, a)
     if (
@@ -436,8 +444,50 @@ def install(a):
         != "yes"
     ):
         sys.exit("enable user lingering on the controller first")
-    base = Path.home() / ".local/share/runr" / a.host
     command(["systemctl", "--user", "show", "--property=Version"])
+
+
+def _sync_and_verify_units(
+    a,
+    base,
+    files,
+    *,
+    force_reload,
+    restart_workers=False,
+    disable_browser=False,
+    action_word,
+):
+    unitdir = Path.home() / ".config/systemd/user"
+    links = {unitdir / Path(k).name: base / k for k in files if k.startswith("units/")}
+    prefix = f"ci-{a.host}"
+    services = [f"{prefix}-worker@{role}.service" for role in a.roles]
+    services.append(f"{prefix}-health.timer")
+    ctl = ["systemctl", "--user"]
+    if force_reload or any(not link.is_symlink() for link in links):
+        unitdir.mkdir(parents=True, exist_ok=True)
+        for link, source in links.items():
+            if not link.is_symlink():
+                link.symlink_to(source)
+        command(ctl + ["daemon-reload"])
+        if disable_browser and "browser" not in a.roles:
+            try:
+                command(ctl + ["disable", "--now", f"{prefix}-worker@browser.service"])
+            except subprocess.CalledProcessError:
+                pass
+        command(ctl + ["enable", "--now", *services])
+    if restart_workers:
+        command(
+            ctl + ["restart", *[f"{prefix}-worker@{role}.service" for role in a.roles]]
+        )
+    for service in services:
+        command(ctl + ["is-enabled", "--quiet", service])
+        command(ctl + ["is-active", "--quiet", service])
+    wait_for_health(a, base, action_word)
+
+
+def install(a):
+    _preflight(a)
+    base = Path.home() / ".local/share/runr" / a.host
     if a.bootstrap:
         prepare(a, base)
     pin_node(a)
@@ -470,22 +520,10 @@ def install(a):
     if result not in {"installed", "unchanged"}:
         sys.exit("unexpected worker response, check its installation before continuing")
     if a.bootstrap:
-        access.secure(a.bootstrap, a.ip, command)
-    prefix = f"ci-{a.host}"
-    services = [f"{prefix}-worker@{role}.service" for role in a.roles]
-    services.append(f"{prefix}-health.timer")
-    ctl = ["systemctl", "--user"]
-    if result == "installed" or any(not link.is_symlink() for link in links):
-        unitdir.mkdir(parents=True, exist_ok=True)
-        for link, source in links.items():
-            if not link.is_symlink():
-                link.symlink_to(source)
-        command(ctl + ["daemon-reload"])
-        command(ctl + ["enable", "--now", *services])
-    for service in services:
-        command(ctl + ["is-enabled", "--quiet", service])
-        command(ctl + ["is-active", "--quiet", service])
-    wait_for_health(a, base, result)
+        secure(a.bootstrap, a.ip, command)
+    _sync_and_verify_units(
+        a, base, files, force_reload=(result == "installed"), action_word=result
+    )
 
 
 def upgrade(a):
@@ -508,14 +546,7 @@ def upgrade(a):
         )
         return
 
-    for project in sorted(set(a.roles.values())):
-        check_repo(project, a)
-    if (
-        command(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"])
-        != "yes"
-    ):
-        sys.exit("enable user lingering on the controller first")
-    command(["systemctl", "--user", "show", "--property=Version"])
+    _preflight(a)
     pin_node(a)
     if old_node and a.node_id != old_node:
         sys.exit("Worker Tailscale node ID changed; refusing in-place upgrade")
@@ -525,15 +556,11 @@ def upgrade(a):
         sys.exit(
             "Bootstrapped hosts restrict ciworker. Pass --admin USER (for example --admin root) with --upgrade --apply."
         )
-    prefix_cmd = "" if admin_user == "root" else "sudo -n "
-    remote_cmd = (
-        f'test "$(tailscale ip -4)" = "{a.ip}" && '
-        f"{prefix_cmd}bash -s -- upgrade-ci-worker"
+    upgrade_cmd = tail_admin(
+        f"{admin_user}@{a.ip}", a.ip, "bash -s -- upgrade-ci-worker"
     )
-    result = command(
-        ["tailscale", "ssh", f"{admin_user}@{a.ip}", remote_cmd],
-        input=files["install-worker.sh"],
-    )
+    upgrade_cmd[-1] = f'test "$(tailscale ip -4)" = "{a.ip}" && ' + upgrade_cmd[-1]
+    result = command(upgrade_cmd, input=files["install-worker.sh"])
     if result != "upgraded":
         sys.exit("Unexpected worker upgrade response")
 
@@ -544,10 +571,7 @@ def upgrade(a):
     if backup.exists() or backup.is_symlink():
         sys.exit(f"Refusing existing backup path: {backup}")
     with tempfile.TemporaryDirectory(dir=resolved.parent) as temp:
-        for name, content in files.items():
-            path = Path(temp) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+        _write_bundle_files(temp, files)
         resolved.rename(backup)
         try:
             Path(temp).rename(resolved)
@@ -562,28 +586,15 @@ def upgrade(a):
         sys.exit(f"Refusing to delete unexpected backup path: {backup}")
     shutil.rmtree(backup)
 
-    unitdir = Path.home() / ".config/systemd/user"
-    unitdir.mkdir(parents=True, exist_ok=True)
-    links = {unitdir / Path(k).name: base / k for k in files if k.startswith("units/")}
-    for link, source in links.items():
-        if not link.is_symlink():
-            link.symlink_to(source)
-    prefix = f"ci-{a.host}"
-    services = [f"{prefix}-worker@{role}.service" for role in a.roles]
-    services.append(f"{prefix}-health.timer")
-    ctl = ["systemctl", "--user"]
-    command(ctl + ["daemon-reload"])
-    if "browser" not in a.roles:
-        try:
-            command(ctl + ["disable", "--now", f"{prefix}-worker@browser.service"])
-        except subprocess.CalledProcessError:
-            pass
-    command(ctl + ["enable", "--now", *services])
-    command(ctl + ["restart", *[f"{prefix}-worker@{role}.service" for role in a.roles]])
-    for service in services:
-        command(ctl + ["is-enabled", "--quiet", service])
-        command(ctl + ["is-active", "--quiet", service])
-    wait_for_health(a, base, "upgraded")
+    _sync_and_verify_units(
+        a,
+        base,
+        files,
+        force_reload=True,
+        restart_workers=True,
+        disable_browser=True,
+        action_word="upgraded",
+    )
 
 
 def retire(a):
@@ -643,12 +654,11 @@ def retire(a):
                 f"Warning: active busy runners remain in {repo}: {names}",
                 file=sys.stderr,
             )
-        removed = github.cleanup_stale(
-            repo, prefixes=(prefix + "-",), apply=True, gh=command
+        stale = github.stale_runners(runners, prefixes=(prefix + "-",))
+        deleted = sum(
+            1 for r in stale if github.delete_runner(repo, r["id"], gh=command)
         )
-        print(
-            f"Deleted {len(removed['deleted'])} offline {prefix}-* runners in {repo}."
-        )
+        print(f"Deleted {deleted} offline {prefix}-* runners in {repo}.")
 
     if resolved is not None:
         shutil.rmtree(resolved)

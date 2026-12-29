@@ -34,9 +34,9 @@ flowchart TD
         config["config.py"]
         github["github.py"]
         lock["lock.py"]
+        safety["safety.py"]
         install["permanent/install.py"]
         render["permanent/render.py"]
-        access["permanent/access.py"]
     end
 
     subgraph stdlib["Standalone stdlib files"]
@@ -57,8 +57,8 @@ flowchart TD
     ssh --> config & github & lock & worker
     invite --> config & github & lock & worker
     colab --> config & github & lock
-    install --> config & github & trust & worker & render & access
-    lock --> config
+    install --> config & github & safety & trust & worker & render
+    lock --> config & safety
     github --> config & trust
     config --> worker
 
