@@ -893,14 +893,14 @@ class FleetHealthAndDeployTests(unittest.TestCase):
         store.record_member_failure("vm", "boom", threshold=1)
         store.record_member_failure("paid", "boom", threshold=1)
 
-        loads = [0]
-        real_load = store.load
+        txns = [0]
+        real_txn = store._backend.transaction
 
-        def counting_load():
-            loads[0] += 1
-            return real_load()
+        def counting_txn(*, write: bool):
+            txns[0] += 1
+            return real_txn(write=write)
 
-        store.load = counting_load
+        store._backend.transaction = counting_txn
         evaluate_health(
             fleet,
             store,
@@ -912,9 +912,9 @@ class FleetHealthAndDeployTests(unittest.TestCase):
             },
             list_jobs_fn=lambda repo: [],
         )
-        self.assertEqual(loads[0], 1)
+        self.assertEqual(txns[0], 1)
 
-        loads[0] = 0
+        txns[0] = 0
         prov = Mock()
         prov.quota.return_value = QuotaSnapshot(provider="boat")
         prov.health.return_value = HealthReport(
@@ -928,7 +928,69 @@ class FleetHealthAndDeployTests(unittest.TestCase):
             list_runners_fn=lambda repo: [],
         )
         coord.status(pools=[pool])
-        self.assertEqual(loads[0], 1)
+        self.assertEqual(txns[0], 1)
+
+    def test_sqlite_lazy_reads_do_not_create_db_or_state_dir(self):
+        from unittest.mock import Mock
+
+        from runr.config import load_pool
+        from runr.fleet.config import load_fleet
+        from runr.fleet.health import evaluate_health
+        from runr.fleet.models import HealthReport, QuotaSnapshot
+        from runr.fleet.scheduler import FleetCoordinator
+
+        empty_dir = self.home / "never-created-state"
+        store = FleetStore(empty_dir)
+        self.assertEqual(store.is_paused(), (False, ""))
+        self.assertIsNone(store.current_leader())
+        self.assertEqual(store.current_fence_token(), 0)
+        self.assertIsNone(store.controller_heartbeat())
+        self.assertIsNone(store.provider_cooldown_until("boat"))
+        self.assertEqual(store.read_events(), [])
+        self.assertEqual(store.summarize_metrics()["events_scanned"], 0)
+        self.assertFalse(empty_dir.exists())
+
+        cfg = {
+            "version": 1,
+            "members": [
+                {
+                    "name": "vm",
+                    "provider": "ssh",
+                    "target": "build",
+                    "pools": ["alex/widget"],
+                }
+            ],
+        }
+        self.cfg_path.write_text(json.dumps(cfg))
+        fleet = load_fleet(self.cfg_path)
+        pool = load_pool(self.home / "pools.json", "alex/widget")
+        evaluate_health(
+            fleet,
+            store,
+            pools=[pool],
+            rate_limit_fn=lambda: {
+                "limit": 5000,
+                "remaining": 5000,
+                "remaining_pct": 100.0,
+            },
+            list_jobs_fn=lambda repo: [],
+        )
+        prov = Mock()
+        prov.quota.return_value = QuotaSnapshot(provider="ssh")
+        prov.health.return_value = HealthReport(
+            member="vm", provider="ssh", healthy=True, state="running"
+        )
+        coord = FleetCoordinator(
+            fleet,
+            store,
+            providers={"ssh": prov},
+            queue_fn=lambda p: [],
+            list_runners_fn=lambda repo: [],
+        )
+        coord.status(pools=[pool])
+        coord.reconcile(pools=[pool], apply=False)
+        coord.drain([pool], dry_run=True)
+        self.assertFalse(empty_dir.exists())
 
 
 class FleetWebhookTests(unittest.TestCase):

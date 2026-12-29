@@ -17,13 +17,96 @@ from unittest.mock import Mock, patch
 
 from runr.config import load_pool
 from runr.fleet.config import load_fleet
-from runr.fleet.ha import PostgresFleetStore
 from runr.fleet.models import StaleLeaderError
 from runr.fleet.scheduler import FleetCoordinator
 from runr.fleet.state import FleetStore
 
 
-class CompetingControllers(unittest.TestCase):
+class FleetStoreContractMixin:
+    """Shared contract suite verifying identical behavior across SQLite and PostgreSQL."""
+
+    def make_store_pair(self) -> tuple[FleetStore, FleetStore]:
+        raise NotImplementedError
+
+    def test_contract_leader_election_fencing_and_expiry(self):
+        a, b = self.make_store_pair()
+        lease = a.acquire_leader(leader_id="ctrl-a", ttl_seconds=60)
+        self.assertEqual(a.current_leader().leader_id, "ctrl-a")
+        with self.assertRaises(StaleLeaderError):
+            b.acquire_leader(leader_id="ctrl-b", ttl_seconds=60)
+        with self.assertRaises(StaleLeaderError):
+            a.acquire_leader(leader_id="ctrl-a", ttl_seconds=60)
+
+        tok = lease.fence_token
+        renewed = a.renew_leader(leader_id="ctrl-a", fence_token=tok, ttl_seconds=60)
+        self.assertEqual(renewed.fence_token, lease.fence_token)
+
+        a.upsert_lease(
+            {"lease_id": "job-1", "member": "vm", "repo": "alex/widget"},
+            require_fence_token=lease.fence_token,
+        )
+        self.assertIn("job-1", b.load()["leases"])
+
+        self.assertTrue(
+            a.release_leader(leader_id="ctrl-a", fence_token=lease.fence_token)
+        )
+        self.assertIsNone(b.current_leader())
+        with self.assertRaises(StaleLeaderError):
+            a.update(lambda doc: None, require_fence_token=lease.fence_token)
+
+        expired = a.acquire_leader(
+            leader_id="old", ttl_seconds=10, now=time.time() - 120
+        )
+        with self.assertRaises(StaleLeaderError):
+            a.renew_leader(leader_id="old", fence_token=expired.fence_token)
+        with self.assertRaises(StaleLeaderError):
+            a.update(lambda doc: None, require_fence_token=expired.fence_token)
+
+    def test_contract_snapshot_heartbeat_cooldown_cost_and_events(self):
+        a, b = self.make_store_pair()
+        now = time.time()
+        day = "2026-12-28"
+        a.set_paused(True, "drill")
+        a.record_heartbeat("run-contract", now=now)
+        a.set_provider_cooldown("boat", until=now + 600, reason="429")
+        a.set_provider_cooldown("boat", until=now + 60, reason="shorter")
+        a.add_spend("boat", 0.4, day=day)
+        a.record_balance_snapshot("boat", 10.0, day=day, now=now - 60)
+        a.record_balance_snapshot("boat", 9.5, day=day, now=now)
+        a.emit_event(
+            "job_finished",
+            provider="boat",
+            member="paid",
+            status="completed",
+            job_conclusion="success",
+            runner_id=11,
+            duration_s=12.0,
+            pickup_s=3.0,
+        )
+        a.emit_event("vm_stop_failed", provider="boat", member="paid", error="timeout")
+
+        self.assertGreaterEqual(b.provider_cooldown_until("boat", now=now), now + 599)
+        snap = b.snapshot(now=now, since_hours=24.0, providers=["boat"], day=day)
+        self.assertTrue(snap["state"]["paused"])
+        self.assertEqual(snap["heartbeat"]["run_id"], "run-contract")
+        self.assertAlmostEqual(snap["daily_spend_usd"], 0.4)
+        recon = snap["cost_reconciliation"]["boat"]
+        self.assertAlmostEqual(recon["provider_delta_usd"], 0.5)
+        self.assertAlmostEqual(recon["drift_usd"], 0.1)
+        self.assertEqual(snap["metrics"]["totals"]["completed"], 1)
+        self.assertEqual(snap["metrics"]["totals"]["conclusions"], {"success": 1})
+        self.assertEqual(len(snap["recent_stop_failures"]), 1)
+
+
+class SqliteStoreContractTests(FleetStoreContractMixin, unittest.TestCase):
+    def make_store_pair(self) -> tuple[FleetStore, FleetStore]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "state"
+        return FleetStore(root), FleetStore(root)
+
+
+class CompetingControllers(FleetStoreContractMixin, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not shutil.which("pg_config") or os.geteuid() == 0:
@@ -85,8 +168,12 @@ class CompetingControllers(unittest.TestCase):
             check=True,
         )
         dsn = f"host={self.root} dbname={database} port=5432"
-        self.a = PostgresFleetStore(dsn)
-        self.b = PostgresFleetStore(dsn)
+        self.database = database
+        self.a = FleetStore.postgres(dsn)
+        self.b = FleetStore.postgres(dsn)
+
+    def make_store_pair(self) -> tuple[FleetStore, FleetStore]:
+        return self.a, self.b
 
     def release(self):
         leader = self.a.current_leader()
@@ -155,9 +242,21 @@ class CompetingControllers(unittest.TestCase):
         self.assertNotIn("dup1", self.b.load()["leases"])
 
     def test_postgres_creates_expected_indexes(self):
-        with self.a._connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")
-            names = {row[0] for row in cur.fetchall()}
+        out = subprocess.check_output(
+            [
+                self.binary / "psql",
+                "-h",
+                self.root,
+                "-p",
+                "5432",
+                "-d",
+                self.database,
+                "-tAc",
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'",
+            ],
+            text=True,
+        )
+        names = {line.strip() for line in out.splitlines() if line.strip()}
         for expected in (
             "idx_fleet_balance_provider_day",
             "idx_fleet_events_epoch",

@@ -167,7 +167,7 @@ class _Drain:
 
     def _leader_time(self) -> float | None:
         # Shared controllers must all use the database clock.
-        return None if self.c.fleet.storage.backend == "postgres" else self.clock()
+        return None if self.store.uses_db_clock else self.clock()
 
     def stopping(self) -> bool:
         return (
@@ -984,7 +984,7 @@ class _Drain:
         done = threading.Event()
         keeper = None
         try:
-            if not dry_run and self.c.fleet.storage.backend == "postgres":
+            if not dry_run and self.store.needs_leader_keepalive:
                 keeper = threading.Thread(
                     target=self._keep_leader, args=(done, leader_ttl)
                 )
