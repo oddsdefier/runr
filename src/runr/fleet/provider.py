@@ -7,7 +7,6 @@ import re
 import shlex
 import subprocess
 import time
-from abc import ABC
 from collections.abc import Callable
 from typing import Any
 
@@ -19,9 +18,7 @@ from runr.fleet.models import (
     HealthReport,
     JobOutcome,
     JobStatus,
-    MemberMode,
     MemberSpec,
-    NativeReport,
     PermanentError,
     ProviderConfig,
     ProvisionResult,
@@ -176,10 +173,6 @@ def classify_github_error(error: Exception) -> FleetError:
     return PermanentError(str(error))
 
 
-def ssh_cmd_for_access(access: AccessHandle) -> list[str]:
-    return ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file)
-
-
 def list_managed_containers(
     access: AccessHandle,
     *,
@@ -188,7 +181,7 @@ def list_managed_containers(
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> tuple[str, ...]:
     cmd = [
-        *ssh_cmd_for_access(access),
+        *ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file),
         'docker ps --filter label=runr.managed=1 --format \'{{.Names}}|{{.Label "runr.member"}}|{{.Label "runr.pool"}}|{{.Label "runr.repo"}}\'',
     ]
     try:
@@ -280,7 +273,10 @@ def kill_managed_container(
             "done"
         )
         timeout = 60
-    cmd = [*ssh_cmd_for_access(access), script]
+    cmd = [
+        *ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file),
+        script,
+    ]
     try:
         command(
             cmd,
@@ -309,7 +305,7 @@ def execute_ssh_docker_job(
     if not CONTAINER_NAME_RE.fullmatch(container_name):
         raise PermanentError(f"Invalid managed container name: {container_name!r}")
     started = time.monotonic()
-    cmd = ssh_cmd_for_access(access)
+    cmd = ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file)
     try:
         ssh.run_worker_job(
             cmd,
@@ -366,39 +362,35 @@ def execute_ssh_docker_job(
         )
 
 
-class Provider(ABC):
-    """Minimal common base for queue observers and managed worker providers."""
+class ManagedHost:
+    """Shared base for managed worker hosts running disposable SSH+Docker jobs."""
 
     name: str
-    mode: MemberMode
+    requires_running_for_cancel: bool = False
 
-    def __init__(self, config: ProviderConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ProviderConfig | None = None,
+        *,
+        command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self.config = config or ProviderConfig(name=getattr(self, "name", "unknown"))
-
-
-class NativeProvider(Provider):
-    """Read-only queue observer for native CI providers (QueueSource)."""
-
-    def inspect_native(self, member: MemberSpec, repos: list[str]) -> NativeReport:
-        raise PermanentError(
-            f"Provider {self.name!r} ({self.mode.value}) does not support inspect_native()"
-        )
-
-
-class ManagedProvider(Provider):
-    """Lifecycle and power controller for managed worker hosts (WorkerProvider)."""
+        self._command = command
+        self._clock = clock
 
     def start(
         self, member: MemberSpec, *, before_start: Callable[[], None]
     ) -> StartResult:
-        raise PermanentError(
-            f"Provider {self.name!r} ({self.mode.value}) does not support start()"
-        )
+        raise PermanentError(f"Provider {self.name!r} does not support start()")
 
     def refresh_access(self, member: MemberSpec) -> AccessHandle:
         raise PermanentError(
-            f"Provider {self.name!r} ({self.mode.value}) does not support refresh_access()"
+            f"Provider {self.name!r} does not support refresh_access()"
         )
+
+    def cached_access(self, member: MemberSpec) -> AccessHandle | None:
+        return None
 
     def health(
         self,
@@ -406,14 +398,10 @@ class ManagedProvider(Provider):
         access: AccessHandle | None = None,
         pools: list[dict[str, Any]] = (),
     ) -> HealthReport:
-        raise PermanentError(
-            f"Provider {self.name!r} ({self.mode.value}) does not support health()"
-        )
+        raise PermanentError(f"Provider {self.name!r} does not support health()")
 
     def stop(self, member: MemberSpec, *, force: bool = False) -> StopResult:
-        raise PermanentError(
-            f"Provider {self.name!r} ({self.mode.value}) does not support stop()"
-        )
+        raise PermanentError(f"Provider {self.name!r} does not support stop()")
 
     def quota(self, member: MemberSpec) -> QuotaSnapshot:
         return QuotaSnapshot(provider=self.name)
@@ -431,10 +419,6 @@ class ManagedProvider(Provider):
     def required_lifetime(self, member: MemberSpec, job_timeout: int) -> float | None:
         return None
 
-
-class DockerProvider(ManagedProvider):
-    """Prepare a dedicated SSH host and run one disposable Docker worker."""
-
     def _probe_docker_health(
         self,
         member: MemberSpec,
@@ -448,7 +432,7 @@ class DockerProvider(ManagedProvider):
         work_dir = member.settings.get("work_dir")
         try:
             caps = ssh.check_host(
-                ssh_cmd_for_access(access),
+                ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file),
                 list(pools),
                 self._command,
                 work_dir=work_dir,
@@ -499,7 +483,13 @@ class DockerProvider(ManagedProvider):
             expires_at=expires_at,
         )
 
-    def provision(self, member, pools, *, apply=False):
+    def provision(
+        self,
+        member: MemberSpec,
+        pools: list[dict[str, Any]],
+        *,
+        apply: bool = False,
+    ) -> ProvisionResult:
         if not apply:
             images = tuple(
                 ssh.setup(member.target, pools=pools, apply=False, ssh_cmd=[])["images"]
@@ -512,7 +502,8 @@ class DockerProvider(ManagedProvider):
                 images=images,
             )
         try:
-            cmd = ssh_cmd_for_access(self.refresh_access(member))
+            access = self.refresh_access(member)
+            cmd = ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file)
             applied = ssh.setup(
                 member.target,
                 pools=pools,

@@ -122,23 +122,181 @@ class FleetReconcilerAndProtocolTests(unittest.TestCase):
         self.state_dir = self.home / "state"
         self.state_dir.mkdir()
 
-    def test_protocols_separate_native_queue_source_from_worker_provider(self):
-        from runr.fleet.protocols import Executor, QueueSource, WorkerProvider
-        from runr.fleet.providers.boat import BoatProvider
-        from runr.fleet.providers.github_hosted import GitHubHostedProvider
-        from runr.fleet.providers.ssh import SshProvider
+    def test_pure_scheduler_selection_budget_and_backoff(self):
+        from runr.config import load_pool
+        from runr.fleet.drain import (
+            compute_poll_interval,
+            compute_queue_backoff,
+            is_member_affordable,
+            select_member,
+        )
+        from runr.fleet.models import MemberMode, MemberSpec, ProviderConfig
 
-        gh = GitHubHostedProvider()
-        boat = BoatProvider()
-        ssh_p = SshProvider()
-        self.assertIsInstance(gh, QueueSource)
-        self.assertNotIsInstance(gh, WorkerProvider)
-        self.assertNotIsInstance(gh, Executor)
-        self.assertIsInstance(boat, WorkerProvider)
-        self.assertIsInstance(boat, Executor)
-        self.assertNotIsInstance(boat, QueueSource)
-        self.assertIsInstance(ssh_p, WorkerProvider)
-        self.assertIsInstance(ssh_p, Executor)
+        pool = load_pool(self.home / "pools.json", "alex/widget")
+        cheap = MemberSpec(
+            name="cheap",
+            provider="ssh",
+            mode=MemberMode.ORCHESTRATED,
+            pools=("alex/widget",),
+            priority=20,
+            hourly_usd=0.0,
+            settings={"target": "vm1"},
+        )
+        warm_paid = MemberSpec(
+            name="paid",
+            provider="boat",
+            mode=MemberMode.ORCHESTRATED,
+            pools=("alex/widget",),
+            priority=10,
+            hourly_usd=1.0,
+            scale_min_queue=2,
+            settings={"sandbox_id": "bx_123456"},
+        )
+        cfgs = {
+            "ssh": ProviderConfig("ssh", max_concurrency=1),
+            "boat": ProviderConfig("boat", max_concurrency=1, max_daily_usd=2.0),
+        }
+
+        # depth=1 skips cold scale_min_queue=2 member and selects cheap.
+        chosen = select_member(
+            [cheap, warm_paid],
+            pool,
+            depth=1,
+            provider_config_fn=cfgs.__getitem__,
+            active_names=set(),
+            reserved_names=set(),
+            blocked_names=set(),
+            warm_names=set(),
+            provider_active_counts={},
+            throttled_providers=set(),
+            open_circuits=set(),
+            affordable_fn=lambda m: True,
+        )
+        self.assertEqual(chosen.name, "cheap")
+
+        # Warm host overrides scale_min_queue and wins over cold host.
+        chosen_warm = select_member(
+            [cheap, warm_paid],
+            pool,
+            depth=1,
+            provider_config_fn=cfgs.__getitem__,
+            active_names=set(),
+            reserved_names=set(),
+            blocked_names=set(),
+            warm_names={"paid"},
+            provider_active_counts={},
+            throttled_providers=set(),
+            open_circuits=set(),
+            affordable_fn=lambda m: True,
+        )
+        self.assertEqual(chosen_warm.name, "paid")
+
+        # Budget check blocks when projected spend exceeds run or provider budget.
+        self.assertTrue(
+            is_member_affordable(
+                warm_paid,
+                host_accrued_by_provider={},
+                active_members=[],
+                timeout_fn=lambda m: 1800,
+                run_cost_usd=0.0,
+                run_budget_usd=1.0,
+                daily_spend_usd=0.0,
+                daily_budget_usd=5.0,
+                provider_daily_spend_usd=0.0,
+                provider_daily_limit_usd=2.0,
+            )
+        )
+        self.assertFalse(
+            is_member_affordable(
+                warm_paid,
+                host_accrued_by_provider={},
+                active_members=[],
+                timeout_fn=lambda m: 3600,
+                run_cost_usd=0.2,
+                run_budget_usd=1.0,
+                daily_spend_usd=0.0,
+                daily_budget_usd=5.0,
+                provider_daily_spend_usd=0.0,
+                provider_daily_limit_usd=2.0,
+            )
+        )
+
+        # Backoff & poll intervals stay bounded.
+        self.assertEqual(
+            compute_queue_backoff(1, base_interval=20.0, rate_limited=False), 20.0
+        )
+        self.assertEqual(
+            compute_queue_backoff(5, base_interval=20.0, rate_limited=False), 300.0
+        )
+        self.assertEqual(
+            compute_queue_backoff(
+                1, base_interval=20.0, rate_limited=True, retry_after=90.0
+            ),
+            90.0,
+        )
+        self.assertEqual(
+            compute_poll_interval(20.0, 60.0, idle_polls=3, has_active=False), 60.0
+        )
+        self.assertEqual(
+            compute_poll_interval(
+                20.0, 60.0, idle_polls=3, has_active=False, soonest_retry_s=45.0
+            ),
+            45.0,
+        )
+
+    def test_boat_stopped_sandbox_refuses_blind_lease_clear(self):
+        import json as _json
+        import subprocess
+        from unittest.mock import Mock
+
+        from runr.fleet.config import load_fleet
+        from runr.fleet.providers.boat import BoatProvider
+        from runr.fleet.scheduler import FleetCoordinator
+
+        cfg = {
+            "version": 1,
+            "members": [
+                {
+                    "name": "paid",
+                    "provider": "boat",
+                    "sandbox_id": "bx_stopped1",
+                    "pools": ["alex/widget"],
+                }
+            ],
+        }
+        self.cfg_path.write_text(_json.dumps(cfg))
+        fleet = load_fleet(self.cfg_path)
+        store = FleetStore(self.state_dir)
+        store.upsert_lease(
+            {
+                "lease_id": "stale1111111",
+                "member": "paid",
+                "provider": "boat",
+                "target": "bx_stopped1",
+                "repo": "alex/widget",
+                "container_name": "runr-stale1111111",
+                "container_started": True,
+                "pid": -1,
+                "expires_at": 0,
+            }
+        )
+        boat = BoatProvider(
+            command=lambda args, **kw: subprocess.CompletedProcess(
+                args, 0, stdout=_json.dumps({"state": "stopped"}), stderr=""
+            )
+        )
+        coord = FleetCoordinator(
+            fleet,
+            store,
+            providers={"boat": boat},
+            list_runners_fn=lambda repo: [],
+            delete_runner_fn=Mock(return_value=True),
+        )
+        report = coord.reconcile(apply=True)
+        self.assertTrue(
+            any("stopped sandbox" in err for err in report["errors"]), report
+        )
+        self.assertIn("stale1111111", store.load()["leases"])
 
     def test_reconcile_runs_independently_while_drain_lock_is_held(self):
         import os
@@ -805,14 +963,20 @@ class FleetHealthAndDeployTests(unittest.TestCase):
     def test_deploy_renders_and_writes_three_systemd_controller_units(self):
         from unittest.mock import Mock
 
-        from runr.fleet.deploy import install_systemd_units, render_systemd_units
+        from runr.fleet.deploy import deploy_systemd_units
 
-        units = render_systemd_units(
+        unit_dir = self.home / "systemd"
+        preview = deploy_systemd_units(
             pools=["alex/widget"],
             executable="/usr/local/bin/runr",
             config_path=self.cfg_path,
             state_dir=self.state_dir,
+            unit_dir=unit_dir,
+            apply=False,
         )
+        self.assertEqual(preview["mode"], "preview")
+        self.assertFalse(unit_dir.exists())
+        units = preview["units"]
         self.assertEqual(
             set(units.keys()),
             {
@@ -831,14 +995,12 @@ class FleetHealthAndDeployTests(unittest.TestCase):
         )
         self.assertIn("fleet health --require-heartbeat", units["runr-health.service"])
 
-        unit_dir = self.home / "systemd"
-        preview = install_systemd_units(units, unit_dir=unit_dir, apply=False)
-        self.assertEqual(preview["mode"], "preview")
-        self.assertFalse(unit_dir.exists())
-
         calls = []
-        applied = install_systemd_units(
-            units,
+        applied = deploy_systemd_units(
+            pools=["alex/widget"],
+            executable="/usr/local/bin/runr",
+            config_path=self.cfg_path,
+            state_dir=self.state_dir,
             unit_dir=unit_dir,
             apply=True,
             command=lambda args, **kw: calls.append(args) or Mock(returncode=0),
@@ -1077,7 +1239,7 @@ class FleetWebhookTests(unittest.TestCase):
         from unittest.mock import patch
 
         from runr.fleet.cli import _drain_main
-        from runr.fleet.deploy import render_systemd_units
+        from runr.fleet.deploy import deploy_systemd_units
         from runr.fleet.models import PermanentError
         from runr.fleet.scheduler import FleetCoordinator
 
@@ -1085,20 +1247,22 @@ class FleetWebhookTests(unittest.TestCase):
             root = Path(tmp)
             cfg = root / "fleet.json"
             with self.assertRaises(PermanentError):
-                render_systemd_units(
+                deploy_systemd_units(
                     pools=["alex/widget"],
                     executable="/usr/local/bin/runr",
                     config_path=cfg,
                     state_dir=root / "state",
                     webhook_bind="0.0.0.0:9999",
+                    apply=False,
                 )
-            units = render_systemd_units(
+            units = deploy_systemd_units(
                 pools=["alex/widget"],
                 executable="/usr/local/bin/runr",
                 config_path=cfg,
                 state_dir=root / "state",
                 webhook_bind="127.0.0.1:8787",
-            )
+                apply=False,
+            )["units"]
             self.assertIn("--webhook-bind 127.0.0.1:8787", units["runr-fleet.service"])
 
             with (

@@ -9,31 +9,142 @@ import socket
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, cast
 
 from runr import config as pool_config
-from runr import github
 from runr.fleet.models import (
     AccessHandle,
+    FleetConfig,
     IdleStopPolicy,
     JobOutcome,
     JobStatus,
     MemberSpec,
     PermanentError,
+    ProviderConfig,
     RateLimitError,
     StaleLeaderError,
     TransientError,
     WorkerState,
     redact,
 )
-from runr.fleet.protocols import WorkerProvider
-from runr.fleet.provider import classify_github_error, retry_transient
+from runr.fleet.provider import ManagedHost, classify_github_error, retry_transient
+from runr.fleet.state import FleetStore
 
 
 def pool_key(pool: dict[str, Any]) -> str:
     return pool["repo"].lower() + ":" + pool["label"]
+
+
+def compute_queue_backoff(
+    attempt: int,
+    *,
+    base_interval: float,
+    rate_limited: bool,
+    retry_after: float | None = None,
+) -> float:
+    """Compute watch-mode retry backoff for transient or rate-limited queue polls."""
+    if rate_limited:
+        return min(600.0, max(float(retry_after or 60.0), float(base_interval)))
+    return min(300.0, float(base_interval) * (2 ** min(max(0, attempt - 1), 4)))
+
+
+def compute_poll_interval(
+    base_interval: float,
+    max_poll_interval: float | None,
+    *,
+    idle_polls: int,
+    has_active: bool,
+    soonest_retry_s: float | None = None,
+) -> float:
+    """Compute the next poll sleep duration given idle streaks and pool retry windows."""
+    if max_poll_interval is not None and not has_active and idle_polls >= 1:
+        interval = min(
+            float(max_poll_interval),
+            float(base_interval) * (2 ** min(idle_polls - 1, 4)),
+        )
+    else:
+        interval = float(base_interval)
+    if soonest_retry_s is not None:
+        return max(float(base_interval), float(soonest_retry_s))
+    return interval
+
+
+def is_member_affordable(
+    member: MemberSpec,
+    *,
+    host_accrued_by_provider: dict[str, float],
+    active_members: list[MemberSpec],
+    timeout_fn: Callable[[MemberSpec], int],
+    run_cost_usd: float,
+    run_budget_usd: float,
+    daily_spend_usd: float,
+    daily_budget_usd: float,
+    provider_daily_spend_usd: float,
+    provider_daily_limit_usd: float | None,
+) -> bool:
+    """Pure budget headroom check for dispatching one additional job on member."""
+    if not member.hourly_usd:
+        return True
+    reserved: dict[str, float] = defaultdict(float, host_accrued_by_provider)
+    for m in [*active_members, member]:
+        reserved[m.provider] += m.hourly_usd * timeout_fn(m) / 3600
+    total = sum(reserved.values())
+    if (
+        run_cost_usd + total > run_budget_usd
+        or daily_spend_usd + total > daily_budget_usd
+        or (
+            provider_daily_limit_usd is not None
+            and provider_daily_spend_usd + reserved[member.provider]
+            > provider_daily_limit_usd
+        )
+    ):
+        return False
+    return True
+
+
+def select_member(
+    members: list[MemberSpec],
+    pool: dict[str, Any],
+    depth: int,
+    *,
+    provider_config_fn: Callable[[str], ProviderConfig],
+    active_names: set[str],
+    reserved_names: set[str],
+    blocked_names: set[str],
+    warm_names: set[str],
+    provider_active_counts: dict[str, int],
+    throttled_providers: set[str],
+    open_circuits: set[str],
+    affordable_fn: Callable[[MemberSpec], bool],
+) -> MemberSpec | None:
+    """Pure member selection preferring warm hosts, lowest priority, and lowest cost."""
+    candidates = []
+    for m in members:
+        cfg = provider_config_fn(m.provider)
+        if (
+            not cfg.enabled
+            or not m.matches_pool(pool)
+            or m.name in active_names
+            or m.name in reserved_names
+            or m.name in blocked_names
+        ):
+            continue
+        if m.provider in throttled_providers or m.name in open_circuits:
+            continue
+        if depth < m.scale_min_queue and m.name not in warm_names:
+            continue
+        if provider_active_counts.get(m.provider, 0) >= cfg.max_concurrency:
+            continue
+        if affordable_fn(m):
+            candidates.append(m)
+    return min(
+        candidates,
+        key=lambda m: (m.name not in warm_names, m.priority, m.hourly_usd, m.name),
+        default=None,
+    )
 
 
 @dataclass
@@ -66,7 +177,10 @@ class _Drain:
 
     def __init__(
         self,
-        coord: Any,
+        fleet: FleetConfig,
+        store: FleetStore,
+        providers: dict[str, Any],
+        gh: Any,
         members: list[MemberSpec],
         shutdown: threading.Event,
         max_jobs: int | None,
@@ -74,14 +188,26 @@ class _Drain:
         max_usd: float | None,
         keep_warm: bool,
         *,
-        store: Any | None = None,
+        wake_fn: Callable[..., Any],
+        release_fn: Callable[..., None],
+        reconcile_fn: Callable[..., dict[str, Any]],
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+        entry_point: str = "cli",
         wake_event: threading.Event | None = None,
     ) -> None:
-        self.c = coord
-        self.store = coord.store if store is None else store
-        self.clock = coord._clock
+        self.fleet = fleet
+        self.store = store
+        self.providers = providers
+        self.gh = gh
+        self._wake = wake_fn
+        self._release = release_fn
+        self._reconcile = reconcile_fn
+        self._sleep = sleep
+        self.clock = clock
+        self._entry_point = entry_point
         self.members = members
-        self.defaults = coord.fleet.defaults
+        self.defaults = fleet.defaults
         self.shutdown = shutdown
         self.wake_event = wake_event
         self.deadline = self.clock() + max_minutes * 60 if max_minutes else math.inf
@@ -119,13 +245,21 @@ class _Drain:
         self.queue_failures: dict[str, int] = defaultdict(int)
         self.pool_retry_at: dict[str, float] = {}
 
+    def _provider(self, member: MemberSpec) -> ManagedHost:
+        prov = self.providers.get(member.provider)
+        if prov is None:
+            raise PermanentError(
+                f"No provider adapter registered for {member.provider!r}"
+            )
+        return cast(ManagedHost, prov)
+
     def event(self, event: str, **fields: Any) -> None:
         if self.report.get("dry_run"):
             return
         self.store.emit_event(
             event,
             run_id=self.report["run_id"],
-            entry_point=self.c._entry_point,
+            entry_point=self._entry_point,
             **fields,
         )
 
@@ -148,7 +282,7 @@ class _Drain:
             seen.add(member.provider)
             if skip_throttled and self.throttle.get(member.provider, 0) > now:
                 continue
-            prov = self.c.providers.get(member.provider)
+            prov = self.providers.get(member.provider)
             if prov is None or not hasattr(prov, "quota"):
                 continue
             try:
@@ -182,7 +316,7 @@ class _Drain:
 
     def _lifetime_bounds(self, host: _Host) -> tuple[float | None, float | None]:
         m = host.member
-        provider = self.c._provider(m)
+        provider = self._provider(m)
         rem = provider.remaining_lifetime(
             m, started_at=host.since, expires_at=host.expires_at, owned=host.owned
         )
@@ -224,66 +358,62 @@ class _Drain:
     def affordable(self, member: MemberSpec) -> bool:
         if not member.hourly_usd:
             return True
-        reserved: dict[str, float] = defaultdict(float)
+        now = self.clock()
+        accrued: dict[str, float] = defaultdict(float)
         for host in self.hosts.values():
             m = host.member
-            reserved[m.provider] += (
-                m.hourly_usd * max(0, self.clock() - host.since) / 3600
-            )
-        for m in [s.host.member for s in self.active.values()] + [member]:
-            reserved[m.provider] += m.hourly_usd * self.timeout(m) / 3600
-        total = sum(reserved.values())
-        provider_limit = self.c.fleet.provider_config(member.provider).max_daily_usd
-        if (
-            self.report["cost_usd"] + total > self.budget
-            or self.store.daily_spend() + total > self.defaults.max_daily_usd
-            or (
-                provider_limit is not None
-                and self.store.daily_spend(provider=member.provider)
-                + reserved[member.provider]
-                > provider_limit
-            )
-        ):
-            if member.name not in self.warned:
-                self.event(
-                    "budget_blocked", provider=member.provider, member=member.name
-                )
-                self.warned.add(member.name)
-            return False
-        return True
+            accrued[m.provider] += m.hourly_usd * max(0, now - host.since) / 3600
+        provider_limit = self.fleet.provider_config(member.provider).max_daily_usd
+        ok = is_member_affordable(
+            member,
+            host_accrued_by_provider=accrued,
+            active_members=[s.host.member for s in self.active.values()],
+            timeout_fn=self.timeout,
+            run_cost_usd=self.report["cost_usd"],
+            run_budget_usd=self.budget,
+            daily_spend_usd=self.store.daily_spend(),
+            daily_budget_usd=self.defaults.max_daily_usd,
+            provider_daily_spend_usd=(
+                self.store.daily_spend(provider=member.provider)
+                if provider_limit is not None
+                else 0.0
+            ),
+            provider_daily_limit_usd=provider_limit,
+        )
+        if not ok and member.name not in self.warned:
+            self.event("budget_blocked", provider=member.provider, member=member.name)
+            self.warned.add(member.name)
+        return ok
 
     def select(self, pool: dict[str, Any], depth: int) -> MemberSpec | None:
         now = self.clock()
-        candidates = []
-        for m in self.members:
-            cfg = self.c.fleet.provider_config(m.provider)
-            if (
-                not cfg.enabled
-                or not m.matches_pool(pool)
-                or m.name in self.active
-                or m.name in self.reserved
-                or m.name in self.blocked
-            ):
-                continue
-            if (
-                self.throttle.get(m.provider, 0) > now
-                or self.store.provider_cooldown_until(m.provider, now=now)
-                or self.store.circuit_open_until(m.name, now=now)
-            ):
-                continue
-            if depth < m.scale_min_queue and m.name not in self.hosts:
-                continue
-            if (
-                sum(s.host.member.provider == m.provider for s in self.active.values())
-                >= cfg.max_concurrency
-            ):
-                continue
-            if self.affordable(m):
-                candidates.append(m)
-        return min(
-            candidates,
-            key=lambda m: (m.name not in self.hosts, m.priority, m.hourly_usd, m.name),
-            default=None,
+        provider_counts: dict[str, int] = defaultdict(int)
+        for slot in self.active.values():
+            provider_counts[slot.host.member.provider] += 1
+        throttled = {
+            p
+            for p in {m.provider for m in self.members}
+            if self.throttle.get(p, 0) > now
+            or self.store.provider_cooldown_until(p, now=now)
+        }
+        open_circuits = {
+            m.name
+            for m in self.members
+            if self.store.circuit_open_until(m.name, now=now)
+        }
+        return select_member(
+            self.members,
+            pool,
+            depth,
+            provider_config_fn=self.fleet.provider_config,
+            active_names=set(self.active.keys()),
+            reserved_names=self.reserved,
+            blocked_names=self.blocked,
+            warm_names=set(self.hosts.keys()),
+            provider_active_counts=provider_counts,
+            throttled_providers=throttled,
+            open_circuits=open_circuits,
+            affordable_fn=self.affordable,
         )
 
     def _refresh_reservations(self) -> None:
@@ -343,7 +473,7 @@ class _Drain:
                 slot.future = executor.submit(self.execute, slot)
             depth -= 1
 
-    def prepare(self, slot: _Slot, provider: WorkerProvider) -> None:
+    def prepare(self, slot: _Slot, provider: ManagedHost) -> None:
         host = slot.host
         m = host.member
         started = self.clock()
@@ -358,7 +488,7 @@ class _Drain:
                 now=started,
                 require_fence_token=self.fence_token or None,
             )
-            wake_res = self.c.wake(
+            wake_res = self._wake(
                 m,
                 self.report["run_id"],
                 fence_token=self.fence_token,
@@ -391,7 +521,7 @@ class _Drain:
                 )
             host.access = access
 
-        retry_transient(check, sleep=self.c._sleep)
+        retry_transient(check, sleep=self._sleep)
         rem, req = self._lifetime_bounds(host)
         if rem is not None and req is not None and rem < req:
             raise PermanentError(
@@ -415,7 +545,7 @@ class _Drain:
 
     def execute(self, slot: _Slot) -> JobOutcome:
         m = slot.host.member
-        provider = self.c._provider(m)
+        provider = self._provider(m)
         pool = slot.pool
         repo = pool["repo"]
         lease_id = slot.container.removeprefix("runr-")
@@ -460,7 +590,7 @@ class _Drain:
             except Exception as err:
                 deleted = False
                 try:
-                    deleted = bool(self.c._delete_runner(repo, runner_id))
+                    deleted = bool(self.gh.delete_runner(repo, runner_id))
                 except Exception:
                     deleted = False
                 self.event(
@@ -484,7 +614,7 @@ class _Drain:
                 raise
 
         def pending(p: dict[str, Any]) -> int | None:
-            return slot.demand if slot.demand in self.c._queue(p) else None
+            return slot.demand if slot.demand in self.gh.queued_jobs(p) else None
 
         if self.stopping():
             return JobOutcome(JobStatus.CANCELLED)
@@ -492,7 +622,7 @@ class _Drain:
         if self.stopping():
             return JobOutcome(JobStatus.CANCELLED)
         # github.dispatch rechecks pending right before generate-jitconfig; avoid double-querying.
-        if self.c._dispatch is not github.dispatch and pending(pool) != slot.demand:
+        if not self.gh.rechecks_pending and pending(pool) != slot.demand:
             return JobOutcome(JobStatus.CANCELLED)
         self.store.set_worker_state(
             m.name,
@@ -509,7 +639,7 @@ class _Drain:
         )
         slot.lease_written = True
         try:
-            jit = self.c._dispatch(
+            jit = self.gh.dispatch(
                 pool,
                 queue=pending,
                 expected_job=slot.demand,
@@ -584,7 +714,7 @@ class _Drain:
             repo = slot.pool["repo"]
             if repo not in by_repo:
                 try:
-                    by_repo[repo] = {r["id"]: r for r in self.c._list_runners(repo)}
+                    by_repo[repo] = {r["id"]: r for r in self.gh.list_runners(repo)}
                 except Exception as err:
                     self.event("github_poll_failed", repo=repo, error=str(err))
                     by_repo[repo] = {}
@@ -599,7 +729,7 @@ class _Drain:
             ):
                 m = slot.host.member
                 try:
-                    slot.cancelled = self.c._provider(m).cancel_job(
+                    slot.cancelled = self._provider(m).cancel_job(
                         m, slot.host.access, slot.container
                     )
                 except Exception as err:
@@ -631,9 +761,7 @@ class _Drain:
                 )
             outcome = JobOutcome(JobStatus.FAILED, detail=redact(str(err)))
         status = outcome.status
-        job_info = self.c.reconciler.runner_job(
-            slot.pool["repo"], slot.demand, slot.runner
-        )
+        job_info = self.gh.runner_job(slot.pool["repo"], slot.demand, slot.runner)
         job_conclusion = (job_info or {}).get("conclusion")
         if slot.runner is not None or slot.lease_written:
             lease_id = slot.container.removeprefix("runr-")
@@ -662,7 +790,7 @@ class _Drain:
                         and saved_lease.get("runner_id") is None
                     ):
                         saved_lease = {**saved_lease, "runner_id": slot.runner}
-                    self.c.release(
+                    self._release(
                         saved_lease,
                         slot.host.access,
                         timeout=status == JobStatus.TIMEOUT,
@@ -737,7 +865,7 @@ class _Drain:
         if host is None or self.leadership_lost:
             return
         m = host.member
-        provider = self.c._provider(m)
+        provider = self._provider(m)
         fence = self.fence_token or None
         try:
             if self._assert_close_authorized(name, host):
@@ -761,7 +889,7 @@ class _Drain:
                     self._assert_close_authorized(name, host)
                     return provider.stop(m)
 
-                result = retry_transient(_stop_owned, sleep=self.c._sleep)
+                result = retry_transient(_stop_owned, sleep=self._sleep)
                 with self._report_lock:
                     self.report["stopped_members"].append(asdict(result))
                 self.store.set_worker_state(
@@ -859,20 +987,12 @@ class _Drain:
         classified = classify_github_error(err)
         self.queue_failures[key] += 1
         if watch and classified.retryable:
-            if isinstance(classified, RateLimitError):
-                backoff = min(
-                    600.0,
-                    max(
-                        float(classified.retry_after or 60.0),
-                        float(self.defaults.poll_interval_seconds),
-                    ),
-                )
-            else:
-                backoff = min(
-                    300.0,
-                    float(self.defaults.poll_interval_seconds)
-                    * (2 ** min(self.queue_failures[key] - 1, 4)),
-                )
+            backoff = compute_queue_backoff(
+                self.queue_failures[key],
+                base_interval=float(self.defaults.poll_interval_seconds),
+                rate_limited=isinstance(classified, RateLimitError),
+                retry_after=classified.retry_after,
+            )
             self.pool_retry_at[key] = now + backoff
             self.event(
                 "queue_retry",
@@ -891,19 +1011,7 @@ class _Drain:
     def _fetch_repo_group(
         self, group: list[dict[str, Any]]
     ) -> list[tuple[dict[str, Any], list[int] | None, Exception | None]]:
-        if self.c._queue is github.queued_jobs and len(group) > 1:
-            try:
-                snap = github.queued_jobs_by_pool(group)
-                return [(pool, snap.get(pool["label"], []), None) for pool in group]
-            except Exception as err:
-                return [(pool, None, err) for pool in group]
-        results = []
-        for pool in group:
-            try:
-                results.append((pool, self.c._queue(pool), None))
-            except Exception as err:
-                results.append((pool, None, err))
-        return results
+        return self.gh.queued_jobs_by_repo(group)
 
     def read_queues(
         self, eligible: list[dict[str, Any]], watch: bool
@@ -968,8 +1076,8 @@ class _Drain:
             watch=watch,
             dry_run=dry_run,
         )
-        leader_ttl = float(self.c.fleet.storage.leader_ttl_seconds)
-        self.c.refresh_github_auth()
+        leader_ttl = float(self.fleet.storage.leader_ttl_seconds)
+        self.gh.refresh_auth()
         if not dry_run:
             self.leader_id = (
                 f"{socket.gethostname()}:{os.getpid()}:{self.report['run_id']}"
@@ -1010,13 +1118,13 @@ class _Drain:
         if not dry_run:
             self.store.record_heartbeat(self.report["run_id"], now=self.clock())
             self._record_balance_snapshots()
-            recovery = self.c.reconcile(apply=True, run_id=self.report["run_id"])
+            recovery = self._reconcile(apply=True, run_id=self.report["run_id"])
             for err in recovery["errors"]:
                 self.error(err)
         eligible = []
         for p in pools:
             try:
-                self.c._authorize_pool(p)
+                self.gh.authorize_pool(p)
                 eligible.append(p)
             except Exception as err:
                 self.error(f"{p['repo']} authorization: {err}")
@@ -1026,7 +1134,7 @@ class _Drain:
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(self.members))) as executor:
                 while eligible and not self.stopping():
-                    self.c.refresh_github_auth()
+                    self.gh.refresh_auth()
                     if not dry_run:
                         try:
                             self._renew(leader_ttl)
@@ -1093,27 +1201,25 @@ class _Drain:
                     else:
                         idle_polls = 0
                     base_interval = float(self.defaults.poll_interval_seconds)
-                    if (
-                        self.defaults.max_poll_interval_seconds is not None
-                        and not self.active
-                        and idle_polls >= 1
-                    ):
-                        interval = min(
-                            float(self.defaults.max_poll_interval_seconds),
-                            base_interval * (2 ** min(idle_polls - 1, 4)),
-                        )
-                    else:
-                        interval = base_interval
                     now = self.clock()
-                    if eligible and all(
-                        self.pool_retry_at.get(pool_key(p), 0.0) > now for p in eligible
-                    ):
-                        soonest = min(
-                            self.pool_retry_at[pool_key(p)] - now for p in eligible
+                    soonest_retry = (
+                        min(self.pool_retry_at[pool_key(p)] - now for p in eligible)
+                        if eligible
+                        and all(
+                            self.pool_retry_at.get(pool_key(p), 0.0) > now
+                            for p in eligible
                         )
-                        interval = max(base_interval, soonest)
+                        else None
+                    )
+                    interval = compute_poll_interval(
+                        base_interval,
+                        self.defaults.max_poll_interval_seconds,
+                        idle_polls=idle_polls,
+                        has_active=bool(self.active),
+                        soonest_retry_s=soonest_retry,
+                    )
                     delay = min(interval, max(0.0, self.deadline - now))
-                    if self.active and self.c._sleep is time.sleep:
+                    if self.active and self._sleep is time.sleep:
                         wait(
                             [
                                 s.future
@@ -1123,7 +1229,7 @@ class _Drain:
                             timeout=delay,
                             return_when=FIRST_COMPLETED,
                         )
-                    elif self.c._sleep is time.sleep:
+                    elif self._sleep is time.sleep:
                         if self.wake_event is not None:
                             end = time.monotonic() + delay
                             while not self.shutdown.is_set() and time.monotonic() < end:
@@ -1136,7 +1242,7 @@ class _Drain:
                         else:
                             self.shutdown.wait(delay)
                     else:
-                        self.c._sleep(delay)
+                        self._sleep(delay)
                 if self.leadership_lost:
                     reason = "leadership_lost"
                 elif self.stopping():

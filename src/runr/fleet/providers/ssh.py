@@ -14,7 +14,6 @@ from runr.fleet.models import (
     AccessHandle,
     AuthError,
     HealthReport,
-    MemberMode,
     MemberSpec,
     PermanentError,
     ProviderConfig,
@@ -23,11 +22,7 @@ from runr.fleet.models import (
     TransientError,
     redact,
 )
-from runr.fleet.provider import (
-    DockerProvider,
-    classify_ssh_failure,
-    ssh_cmd_for_access,
-)
+from runr.fleet.provider import ManagedHost, classify_ssh_failure
 
 _STATE_ALIASES = {
     "running": "running",
@@ -84,11 +79,10 @@ def _parse_hook_output(stdout: str) -> tuple[str | None, bool | None]:
     return _STATE_ALIASES.get(token), None
 
 
-class SshProvider(DockerProvider):
+class SshProvider(ManagedHost):
     """Dedicated Linux host reachable over verified SSH, with optional power hooks."""
 
     name = "ssh"
-    mode = MemberMode.ORCHESTRATED
 
     def __init__(
         self,
@@ -97,9 +91,7 @@ class SshProvider(DockerProvider):
         command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        super().__init__(config)
-        self._command = command
-        self._clock = clock
+        super().__init__(config, command=command, clock=clock)
 
     def _access(self, member: MemberSpec) -> AccessHandle:
         target = str(member.settings["target"])
@@ -113,46 +105,60 @@ class SshProvider(DockerProvider):
             refreshed_at=self._clock(),
         )
 
-    def _power_state(self, member: MemberSpec) -> str | None:
-        status_cmd = member.settings.get("status_cmd")
-        if not status_cmd:
-            return None
+    def _run_hook(
+        self, member: MemberSpec, hook_name: str, *, timeout: int
+    ) -> subprocess.CompletedProcess[Any]:
+        cmd = list(member.settings[hook_name])
         try:
-            res = self._command(
-                list(status_cmd),
+            return self._command(
+                cmd,
                 text=True,
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=30,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            raise TransientError(f"status_cmd timed out for {member.name}") from None
+            raise TransientError(f"{hook_name} timed out for {member.name}") from None
         except subprocess.CalledProcessError as err:
             raise TransientError(
-                f"status_cmd failed for {member.name}: {redact(str(err.stderr or ''), max_len=200)}"
+                f"{hook_name} failed for {member.name}: "
+                f"{redact(str(err.stderr or ''), max_len=200)}"
             ) from None
         except OSError as err:
             raise PermanentError(
-                f"Invalid status_cmd for {member.name}: {err}"
+                f"Invalid {hook_name} for {member.name}: {err}"
             ) from None
+
+    def _run_ssh_true(self, access: AccessHandle) -> None:
+        cmd = [
+            *ssh.ssh_command(access.ssh_target, config_file=access.ssh_config_file),
+            "true",
+        ]
+        self._command(
+            cmd,
+            text=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+
+    def _power_state(self, member: MemberSpec) -> str | None:
+        if not member.settings.get("status_cmd"):
+            return None
+        res = self._run_hook(member, "status_cmd", timeout=30)
         state, _ = _parse_hook_output(res.stdout or "")
         if state is None:
             raise PermanentError(
-                f"Unexpected status_cmd output for {member.name}: {redact(str(res.stdout or ''), max_len=120)}"
+                f"Unexpected status_cmd output for {member.name}: "
+                f"{redact(str(res.stdout or ''), max_len=120)}"
             )
         return state
 
     def _probe_reachable(self, access: AccessHandle) -> bool:
         try:
-            self._command(
-                [*ssh_cmd_for_access(access), "true"],
-                text=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=15,
-            )
+            self._run_ssh_true(access)
             return True
         except subprocess.SubprocessError as err:
             classified = classify_ssh_failure(err)
@@ -166,7 +172,6 @@ class SshProvider(DockerProvider):
         self, member: MemberSpec, *, before_start: Callable[[], None]
     ) -> StartResult:
         access = self._access(member)
-        start_cmd = member.settings.get("start_cmd")
         power = self._power_state(member)
         if power == "running":
             return StartResult(
@@ -186,31 +191,12 @@ class SshProvider(DockerProvider):
                 started_by_us=False,
                 detail=f"SSH host {access.ssh_target} already reachable",
             )
-        if not start_cmd:
+        if not member.settings.get("start_cmd"):
             raise TransientError(
                 f"SSH host {access.ssh_target} is unreachable and has no start_cmd"
             )
         before_start()
-        try:
-            res = self._command(
-                list(start_cmd),
-                text=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=180,
-            )
-        except subprocess.TimeoutExpired:
-            raise TransientError(f"start_cmd timed out for {member.name}") from None
-        except subprocess.CalledProcessError as err:
-            raise TransientError(
-                f"start_cmd failed for {member.name}: {redact(str(err.stderr or ''), max_len=200)}"
-            ) from None
-        except OSError as err:
-            raise PermanentError(
-                f"Invalid start_cmd for {member.name}: {err}"
-            ) from None
-
+        res = self._run_hook(member, "start_cmd", timeout=180)
         state, changed = _parse_hook_output(res.stdout or "")
         started_by_us = True if changed is None else changed
         return StartResult(
@@ -228,14 +214,7 @@ class SshProvider(DockerProvider):
     def refresh_access(self, member: MemberSpec) -> AccessHandle:
         access = self._access(member)
         try:
-            self._command(
-                [*ssh_cmd_for_access(access), "true"],
-                text=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=15,
-            )
+            self._run_ssh_true(access)
         except subprocess.SubprocessError as err:
             raise classify_ssh_failure(err) from None
         except OSError as err:
@@ -287,8 +266,7 @@ class SshProvider(DockerProvider):
         return report
 
     def stop(self, member: MemberSpec, *, force: bool = False) -> StopResult:
-        stop_cmd = member.settings.get("stop_cmd")
-        if not stop_cmd:
+        if not member.settings.get("stop_cmd"):
             return StopResult(
                 member=member.name,
                 provider=self.name,
@@ -296,23 +274,7 @@ class SshProvider(DockerProvider):
                 state="always_on",
                 detail="No stop_cmd configured; host stays running",
             )
-        try:
-            self._command(
-                list(stop_cmd),
-                text=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=120,
-            )
-        except subprocess.TimeoutExpired:
-            raise TransientError(f"stop_cmd timed out for {member.name}") from None
-        except subprocess.CalledProcessError as err:
-            raise TransientError(
-                f"stop_cmd failed for {member.name}: {redact(str(err.stderr or ''), max_len=200)}"
-            ) from None
-        except OSError as err:
-            raise PermanentError(f"Invalid stop_cmd for {member.name}: {err}") from None
+        self._run_hook(member, "stop_cmd", timeout=120)
         return StopResult(
             member=member.name,
             provider=self.name,

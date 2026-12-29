@@ -7,18 +7,20 @@ import json
 import os
 import shutil
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from runr import config as pool_config
 from runr import github
+from runr.fleet.auth import GitHubAppAuth
 from runr.fleet.config import (
     audit_security_posture,
     default_fleet_template,
     fleet_config_path,
     load_fleet,
 )
-from runr.fleet.deploy import install_systemd_units, render_systemd_units
+from runr.fleet.deploy import deploy_systemd_units
 from runr.fleet.health import evaluate_health
 from runr.fleet.models import MemberMode, PermanentError
 from runr.fleet.scheduler import FleetCoordinator
@@ -255,15 +257,17 @@ def _drain_main(argv: list[str]) -> None:
     fleet = load_fleet()
     pools = _load_pools(args.pools, trusted_writers=args.trusted_writer)
     coord = FleetCoordinator(fleet, get_job_fn=github.get_job)
-    webhook_server = None
-    if args.webhook_bind and not args.dry_run:
-        webhook_server = WebhookWakeServer(
-            args.webhook_bind,
-            secret=load_webhook_secret(),
-            allowed_repos={p["repo"] for p in pools},
-        )
-        webhook_server.start()
-    try:
+    with ExitStack() as stack:
+        wake_event = None
+        if args.webhook_bind and not args.dry_run:
+            webhook_server = stack.enter_context(
+                WebhookWakeServer(
+                    args.webhook_bind,
+                    secret=load_webhook_secret(),
+                    allowed_repos={p["repo"] for p in pools},
+                )
+            )
+            wake_event = webhook_server.wake_event
         report = coord.drain(
             pools,
             watch=args.watch,
@@ -273,11 +277,8 @@ def _drain_main(argv: list[str]) -> None:
             keep_warm=args.keep_warm,
             member_names=args.member or None,
             dry_run=args.dry_run,
-            wake_event=webhook_server.wake_event if webhook_server else None,
+            wake_event=wake_event,
         )
-    finally:
-        if webhook_server is not None:
-            webhook_server.stop()
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -595,11 +596,11 @@ def _health_main(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     fleet = load_fleet()
     pools = _load_pools(args.pool)
-    coord = FleetCoordinator(fleet)
-    coord.refresh_github_auth()
+    if fleet.github_app is not None:
+        GitHubAppAuth(fleet.github_app).apply_env()
     report = evaluate_health(
         fleet,
-        coord.store,
+        open_store(fleet),
         pools=pools,
         since_hours=args.since,
         require_heartbeat=args.require_heartbeat,
@@ -663,15 +664,15 @@ def _deploy_main(argv: list[str]) -> None:
     fleet = load_fleet()
     _load_pools(args.pool)
     exe = shutil.which("runr") or str(Path(sys.argv[0]).resolve())
-    units = render_systemd_units(
+    result = deploy_systemd_units(
         pools=args.pool,
         executable=exe,
         config_path=fleet.path,
         state_dir=fleet_state_dir(),
         webhook_bind=args.webhook_bind,
-    )
-    result = install_systemd_units(
-        units, unit_dir=args.unit_dir, apply=args.apply, enable=args.enable
+        unit_dir=args.unit_dir,
+        apply=args.apply,
+        enable=args.enable,
     )
     if result["mode"] == "preview":
         for name, body in result["units"].items():

@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +26,71 @@ from runr.fleet.models import (
 
 SUPPORTED_VERSION = 1
 MAX_FLEET_CONFIG_BYTES = 262144
-PROVIDER_MODES: dict[str, MemberMode] = {
-    "boat": MemberMode.ORCHESTRATED,
-    "ssh": MemberMode.ORCHESTRATED,
-    "boat-native": MemberMode.NATIVE,
-    "github": MemberMode.NATIVE,
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    mode: MemberMode
+    provider_keys: frozenset[str]
+    member_keys: frozenset[str]
+    default_labels: tuple[str, ...] = ()
+
+
+PROVIDER_SPECS: dict[str, ProviderSpec] = {
+    "boat": ProviderSpec(
+        mode=MemberMode.ORCHESTRATED,
+        provider_keys=frozenset(
+            {
+                "enabled",
+                "max_concurrency",
+                "max_daily_usd",
+                "ttl_seconds",
+                "ssh_pubkey_path",
+                "ssh_identity_path",
+                "org",
+                "fail_fast",
+            }
+        ),
+        member_keys=frozenset(
+            {
+                "sandbox_id",
+                "ssh_pubkey_path",
+                "ssh_identity_path",
+                "org",
+                "fail_fast",
+                "snapshot_warn_days",
+                "require_firewall",
+                "work_dir",
+            }
+        ),
+    ),
+    "ssh": ProviderSpec(
+        mode=MemberMode.ORCHESTRATED,
+        provider_keys=frozenset({"enabled", "max_concurrency", "max_daily_usd"}),
+        member_keys=frozenset(
+            {
+                "target",
+                "config_file",
+                "status_cmd",
+                "start_cmd",
+                "stop_cmd",
+                "require_firewall",
+                "work_dir",
+            }
+        ),
+    ),
+    "boat-native": ProviderSpec(
+        mode=MemberMode.NATIVE,
+        provider_keys=frozenset({"enabled", "stale_queue_seconds"}),
+        member_keys=frozenset({"stale_queue_seconds"}),
+        default_labels=("boat",),
+    ),
+    "github": ProviderSpec(
+        mode=MemberMode.NATIVE,
+        provider_keys=frozenset({"enabled", "stale_queue_seconds"}),
+        member_keys=frozenset({"stale_queue_seconds"}),
+        default_labels=("ubuntu-latest",),
+    ),
 }
 FORBIDDEN_SECRET_KEYS = frozenset(
     {
@@ -53,23 +113,6 @@ ALLOWED_TOP_KEYS = frozenset(
     {"version", "defaults", "providers", "members", "github_app", "storage"}
 )
 ALLOWED_DEFAULT_KEYS = {field.name for field in fields(FleetDefaults)}
-ALLOWED_PROVIDER_KEYS: dict[str, frozenset[str]] = {
-    "boat": frozenset(
-        {
-            "enabled",
-            "max_concurrency",
-            "max_daily_usd",
-            "ttl_seconds",
-            "ssh_pubkey_path",
-            "ssh_identity_path",
-            "org",
-            "fail_fast",
-        }
-    ),
-    "ssh": frozenset({"enabled", "max_concurrency", "max_daily_usd"}),
-    "boat-native": frozenset({"enabled", "stale_queue_seconds"}),
-    "github": frozenset({"enabled", "stale_queue_seconds"}),
-}
 ALLOWED_COMMON_MEMBER_KEYS = frozenset(
     {
         "name",
@@ -89,33 +132,6 @@ ALLOWED_COMMON_MEMBER_KEYS = frozenset(
         "capabilities",
     }
 )
-ALLOWED_PROVIDER_MEMBER_KEYS: dict[str, frozenset[str]] = {
-    "boat": frozenset(
-        {
-            "sandbox_id",
-            "ssh_pubkey_path",
-            "ssh_identity_path",
-            "org",
-            "fail_fast",
-            "snapshot_warn_days",
-            "require_firewall",
-            "work_dir",
-        }
-    ),
-    "ssh": frozenset(
-        {
-            "target",
-            "config_file",
-            "status_cmd",
-            "start_cmd",
-            "stop_cmd",
-            "require_firewall",
-            "work_dir",
-        }
-    ),
-    "boat-native": frozenset({"stale_queue_seconds"}),
-    "github": frozenset({"stale_queue_seconds"}),
-}
 
 
 def fleet_config_path() -> Path:
@@ -217,13 +233,14 @@ def _parse_providers(raw: Any) -> dict[str, ProviderConfig]:
         raise PermanentError("fleet.json 'providers' must be an object")
     parsed: dict[str, ProviderConfig] = {}
     for name, body in raw.items():
-        if name not in PROVIDER_MODES:
+        spec = PROVIDER_SPECS.get(name)
+        if spec is None:
             raise PermanentError(
-                f"Unknown provider {name!r}. Supported: {', '.join(sorted(PROVIDER_MODES))}"
+                f"Unknown provider {name!r}. Supported: {', '.join(sorted(PROVIDER_SPECS))}"
             )
         if not isinstance(body, dict):
             raise PermanentError(f"providers.{name} must be an object")
-        unknown = body.keys() - ALLOWED_PROVIDER_KEYS[name]
+        unknown = body.keys() - spec.provider_keys
         if unknown:
             raise PermanentError(
                 f"Unknown fields in providers.{name}: {', '.join(sorted(unknown))}"
@@ -320,12 +337,13 @@ def _parse_member(
             f"Invalid member name {name!r}: use 1-40 lowercase letters, digits, ., _, or -"
         )
     provider = raw.get("provider")
-    if provider not in PROVIDER_MODES:
+    spec = PROVIDER_SPECS.get(provider) if isinstance(provider, str) else None
+    if spec is None:
         raise PermanentError(
             f"Member {name!r} has unknown provider {provider!r}. "
-            f"Supported: {', '.join(sorted(PROVIDER_MODES))}"
+            f"Supported: {', '.join(sorted(PROVIDER_SPECS))}"
         )
-    expected_mode = PROVIDER_MODES[provider]
+    expected_mode = spec.mode
     mode_raw = raw.get("mode", expected_mode.value)
     try:
         mode = MemberMode(mode_raw)
@@ -338,7 +356,7 @@ def _parse_member(
             f"Member {name!r}: provider {provider!r} only supports mode {expected_mode.value!r}"
         )
 
-    allowed = ALLOWED_COMMON_MEMBER_KEYS | ALLOWED_PROVIDER_MEMBER_KEYS[provider]
+    allowed = ALLOWED_COMMON_MEMBER_KEYS | spec.member_keys
     unknown = raw.keys() - allowed
     if unknown:
         raise PermanentError(
@@ -414,6 +432,18 @@ def _parse_member(
     )
 
     settings: dict[str, Any] = {}
+    if mode == MemberMode.ORCHESTRATED:
+        if "require_firewall" in raw:
+            if type(raw["require_firewall"]) is not bool:
+                raise PermanentError(
+                    f"Member {name!r} require_firewall must be boolean"
+                )
+            settings["require_firewall"] = raw["require_firewall"]
+        if "work_dir" in raw:
+            try:
+                settings["work_dir"] = worker.validate_work_dir(raw["work_dir"])
+            except ValueError as err:
+                raise PermanentError(f"Member {name!r} work_dir: {err}") from None
     if provider == "boat":
         sandbox_id = raw.get("sandbox_id")
         if not isinstance(sandbox_id, str) or not BOAT_SANDBOX_RE.fullmatch(sandbox_id):
@@ -434,17 +464,6 @@ def _parse_member(
             settings["snapshot_warn_days"] = _positive_int(
                 raw["snapshot_warn_days"], f"member {name!r} snapshot_warn_days"
             )
-        if "require_firewall" in raw:
-            if type(raw["require_firewall"]) is not bool:
-                raise PermanentError(
-                    f"Member {name!r} require_firewall must be boolean"
-                )
-            settings["require_firewall"] = raw["require_firewall"]
-        if "work_dir" in raw:
-            try:
-                settings["work_dir"] = worker.validate_work_dir(raw["work_dir"])
-            except ValueError as err:
-                raise PermanentError(f"Member {name!r} work_dir: {err}") from None
     elif provider == "ssh":
         target = raw.get("target")
         if not isinstance(target, str):
@@ -468,24 +487,13 @@ def _parse_member(
                         raw[hook], f"member {name!r} {hook}", allow_empty=False
                     )
                 )
-        if "require_firewall" in raw:
-            if type(raw["require_firewall"]) is not bool:
-                raise PermanentError(
-                    f"Member {name!r} require_firewall must be boolean"
-                )
-            settings["require_firewall"] = raw["require_firewall"]
-        if "work_dir" in raw:
-            try:
-                settings["work_dir"] = worker.validate_work_dir(raw["work_dir"])
-            except ValueError as err:
-                raise PermanentError(f"Member {name!r} work_dir: {err}") from None
     else:
         if "stale_queue_seconds" in raw:
             settings["stale_queue_seconds"] = _positive_int(
                 raw["stale_queue_seconds"], f"member {name!r} stale_queue_seconds"
             )
         if not labels:
-            labels = ("boat",) if provider == "boat-native" else ("ubuntu-latest",)
+            labels = spec.default_labels
 
     caps = _parse_capabilities(raw.get("capabilities"), name)
     return MemberSpec(

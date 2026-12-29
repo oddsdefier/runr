@@ -18,7 +18,6 @@ from runr.fleet.models import (
     AuthError,
     CapacityError,
     HealthReport,
-    MemberMode,
     MemberSpec,
     PermanentError,
     ProviderConfig,
@@ -29,7 +28,7 @@ from runr.fleet.models import (
     TransientError,
     fleet_error_from_https,
 )
-from runr.fleet.provider import DockerProvider
+from runr.fleet.provider import ManagedHost
 from runr.fleet.state import fleet_state_dir
 
 DEFAULT_BOAT_API_URL = "https://boat.dev"
@@ -281,11 +280,11 @@ def _parse_boat_limits(data: dict[str, Any]) -> QuotaSnapshot:
     )
 
 
-class BoatProvider(DockerProvider):
+class BoatProvider(ManagedHost):
     """Orchestrated Boat.dev sandbox runner lifecycle adapter."""
 
     name = "boat"
-    mode = MemberMode.ORCHESTRATED
+    requires_running_for_cancel = True
 
     def __init__(
         self,
@@ -296,11 +295,9 @@ class BoatProvider(DockerProvider):
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        super().__init__(config)
-        self._command = command
+        super().__init__(config, command=command, clock=clock)
         self._http_post = http_post
         self._sleep = sleep
-        self._clock = clock
         self._quota_cache: dict[str | None, tuple[float, QuotaSnapshot]] = {}
 
     def _org(self, member: MemberSpec) -> str | None:
