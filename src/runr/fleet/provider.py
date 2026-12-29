@@ -189,7 +189,7 @@ def list_managed_containers(
 ) -> tuple[str, ...]:
     cmd = [
         *ssh_cmd_for_access(access),
-        'docker ps --filter label=runr.managed=1 --format \'{{.Names}}|{{.Label "runr.member"}}|{{.Label "runr.pool"}}\'',
+        'docker ps --filter label=runr.managed=1 --format \'{{.Names}}|{{.Label "runr.member"}}|{{.Label "runr.pool"}}|{{.Label "runr.repo"}}\'',
     ]
     try:
         res = command(
@@ -204,9 +204,7 @@ def list_managed_containers(
         raise classify_ssh_failure(err) from None
     allowed_pools: set[str] | None = None
     if pools is not None and "*" not in pools:
-        allowed_pools = {
-            p.partition("/")[2].lower() if "/" in p else p.lower() for p in pools
-        }
+        allowed_pools = {p.lower() for p in pools}
     names = []
     for raw_line in (res.stdout or "").splitlines():
         line = raw_line.strip()
@@ -220,7 +218,12 @@ def list_managed_containers(
         c_pool = parts[2].strip().lower() if len(parts) > 2 else ""
         if c_member and member_name is not None and c_member != member_name:
             continue
-        if c_pool and allowed_pools is not None and c_pool not in allowed_pools:
+        c_repo = parts[3].strip().lower() if len(parts) > 3 else ""
+        if (
+            (c_pool or c_repo)
+            and allowed_pools is not None
+            and not allowed_pools.intersection((c_pool, c_repo))
+        ):
             continue
         names.append(name)
     return tuple(sorted(names))
@@ -251,11 +254,11 @@ def kill_managed_container(
         prefix = f"{clean_dir}/{container_name}-"
         quoted_prefix = shlex.quote(prefix)
         script = (
-            f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{quoted_name}$); "
+            f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{quoted_name}$) || exit 1; "
             'img=""; '
             'if [ -n "$ids" ]; then '
             "img=$(docker inspect --format '{{.Config.Image}}' $ids 2>/dev/null | head -n1); "
-            "docker rm -f $ids; "
+            'docker rm -f "$ids" || exit 1; '
             "fi; "
             f"for d in {quoted_prefix}*; do "
             '[ -L "$d" ] && continue; [ -d "$d" ] || continue; '
@@ -274,7 +277,7 @@ def kill_managed_container(
             '\'chmod -R u+w "$@" 2>/dev/null || true; for t in "$@"; do rm -rf "$t"/* "$t"/.[!.]* "$t"/..?*; done\' -- $targets >/dev/null 2>&1 || true; '
             "fi; "
             "fi; "
-            'rm -rf -- "$d"; '
+            'rm -rf -- "$d" || exit 1; '
             "fi; "
             "done"
         )

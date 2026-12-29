@@ -286,14 +286,32 @@ def _cleanup_job_dir(job_dir, subdirs, image, extra_groups, run):
     shutil.rmtree(job_dir, ignore_errors=False)
 
 
-_REQUIRED_EGRESS_V4 = (
-    "10.0.0.0/8",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-)
-_REQUIRED_EGRESS_V6 = ("fc00::/7", "fe80::/10")
+_REQUIRED_EGRESS = {
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "fc00::/7",
+        "fe80::/10",
+        "fec0::/10",
+        "ff00::/8",
+    )
+}
 
 
 def _parse_nft_chains(rules):
@@ -324,115 +342,75 @@ def _parse_nft_chains(rules):
     return chains
 
 
-def _rule_matches_iface(line, direction, iface):
-    return bool(
-        re.search(
-            rf'\b{direction}\s+(?:"{re.escape(iface)}"|\{{[^}}]*"{re.escape(iface)}"[^}}]*\}})',
-            line,
-        )
-    )
-
-
-def _rule_verdict(line):
-    has_drop = bool(re.search(r"\b(?:drop|reject)\b", line))
-    has_accept = bool(re.search(r"\baccept\b", line))
-    if has_drop and not has_accept:
-        return "drop"
-    if has_accept and not has_drop:
-        return "accept"
-    return None
+def _guard_rules(lines):
+    for line in lines:
+        yield re.sub(r"\bcounter(?: packets \d+ bytes \d+)? ", "", line)
 
 
 def _input_chain_isolates_bridges(lines):
-    hook_line = next(
-        (
-            line
-            for line in lines
-            if re.search(r"\btype\s+filter\s+hook\s+input\b", line)
-        ),
-        None,
-    )
-    if hook_line is None:
-        return False
-    default_drop = bool(re.search(r"\bpolicy\s+drop\b", hook_line))
+    hooked = default_drop = False
     dropped = set()
-    for line in lines:
-        if line is hook_line:
-            continue
+    for line in _guard_rules(lines):
         if re.fullmatch(
-            r"(?:counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?\s+)?accept", line
+            r"type filter hook input priority [^;]+; policy (accept|drop);", line
         ):
+            hooked = True
+            default_drop = "policy drop" in line
+        elif line in (
+            'iifname "lo" accept',
+            "ct state established,related accept",
+            "drop",
+        ):
+            continue
+        elif match := re.fullmatch(r'iifname "(docker0|br-\*)" drop', line):
+            dropped.add(match[1])
+        else:
             return False
-        verdict = _rule_verdict(line)
-        for iface in ("docker0", "br-*"):
-            if _rule_matches_iface(line, "iifname", iface):
-                if verdict == "accept":
-                    return False
-                if verdict == "drop":
-                    dropped.add(iface)
-    return default_drop or dropped == {"docker0", "br-*"}
+    return hooked and (default_drop or len(dropped) == 2)
 
 
 def _egress_chain_blocks_private(lines):
-    blocked_v4 = set()
-    blocked_v6 = set()
-    for line in lines:
-        verdict = _rule_verdict(line)
-        if verdict == "accept":
-            return False
-        if verdict != "drop":
+    blocked = set()
+    tailscale = False
+    for line in _guard_rules(lines):
+        if line == 'oifname "tailscale0" drop':
+            tailscale = True
             continue
-        if re.search(r"\bip\s+daddr\b", line):
-            for cidr in _REQUIRED_EGRESS_V4:
-                if cidr in line:
-                    blocked_v4.add(cidr)
-        if re.search(r"\bip6\s+daddr\b", line):
-            for cidr in _REQUIRED_EGRESS_V6:
-                if cidr in line:
-                    blocked_v6.add(cidr)
-    return blocked_v4 == set(_REQUIRED_EGRESS_V4) and blocked_v6 == set(
-        _REQUIRED_EGRESS_V6
-    )
+        match = re.fullmatch(r"(ip6?) daddr (?:\{ ([^{}]+) \}|(\S+)) drop", line)
+        if not match:
+            return False
+        for addr in (match[2] or match[3]).split(","):
+            try:
+                network = ipaddress.ip_network(addr.strip())
+            except ValueError:
+                return False
+            if (network.version == 6) != (match[1] == "ip6"):
+                return False
+            blocked.add(network)
+    return tailscale and _REQUIRED_EGRESS <= blocked
 
 
 def _forward_chain_isolates_bridges(lines, chains):
-    hook_line = next(
-        (
-            line
-            for line in lines
-            if re.search(r"\btype\s+filter\s+hook\s+forward\b", line)
-        ),
-        None,
-    )
-    if hook_line is None:
-        return False
-    default_drop = bool(re.search(r"\bpolicy\s+drop\b", hook_line))
-    egress_targets = {}
-    inbound_blocked = set()
-    for line in lines:
-        if line is hook_line:
-            continue
-        verdict = _rule_verdict(line)
-        jump = re.search(r"\bjump\s+([A-Za-z0-9_.-]+)\b", line)
-        for iface in ("docker0", "br-*"):
-            if _rule_matches_iface(line, "iifname", iface):
-                if verdict == "accept" and iface not in egress_targets:
-                    return False
-                if jump and iface not in egress_targets:
-                    egress_targets[iface] = jump.group(1)
-            if _rule_matches_iface(line, "oifname", iface):
-                if verdict == "accept" and "new" in line:
-                    return False
-                if verdict == "drop" and re.search(r"\bct\s+state\b.*\bnew\b", line):
-                    inbound_blocked.add(iface)
-    if set(egress_targets) != {"docker0", "br-*"}:
-        return False
-    if not (default_drop or inbound_blocked == {"docker0", "br-*"}):
-        return False
-    return all(
-        target in chains and _egress_chain_blocks_private(chains[target])
-        for target in set(egress_targets.values())
-    )
+    hooked = default_drop = False
+    egress = set()
+    inbound = set()
+    for line in _guard_rules(lines):
+        if re.fullmatch(
+            r"type filter hook forward priority [^;]+; policy (accept|drop);", line
+        ):
+            hooked = True
+            default_drop = "policy drop" in line
+        elif match := re.fullmatch(r'iifname "(docker0|br-\*)" jump ([\w.-]+)', line):
+            if not _egress_chain_blocks_private(chains.get(match[2], ())):
+                return False
+            egress.add(match[1])
+        elif match := re.fullmatch(
+            r'oifname "(docker0|br-\*)" ct state new drop', line
+        ):
+            inbound.add(match[1])
+        else:
+            return False
+    return hooked and len(egress) == 2 and (default_drop or len(inbound) == 2)
 
 
 def _has_bridge_guard(rules):
@@ -763,16 +741,20 @@ def _container_running(cname, run):
         res = run(
             ["docker", "inspect", "--format", "{{.State.Running}}", cname],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             check=False,
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    out = getattr(res, "stdout", None)
-    rc = getattr(res, "returncode", 1)
-    return rc == 0 and isinstance(out, str) and out.strip().lower() == "true"
+        return None
+    if res.returncode:
+        if re.search(
+            r"No such (object|container): " + re.escape(cname) + r"$", res.stderr or ""
+        ):
+            return False
+        return None
+    return {"true": True, "false": False}.get((res.stdout or "").strip())
 
 
 def _force_remove_container(cname, run):
@@ -824,10 +806,13 @@ def join(ticket, caps, mode, run=subprocess.run):
         if work_dir is not None:
             work_dir = validate_work_dir(work_dir)
             _check_work_dir_symlinks(Path(work_dir))
+            if cname is None:
+                cname = "runr-" + os.urandom(12).hex()
         image = prepare_image(project, run)
         job_dir = None
         subdirs = None
         extra_groups = []
+        needs_inspection = False
         if work_dir is not None:
             job_dir, subdirs, extra_groups = _prepare_job_dir(
                 work_dir, cname, image, run
@@ -904,7 +889,9 @@ def join(ticket, caps, mode, run=subprocess.run):
                     old_hup = None
             started_at = time.monotonic()
             try:
+                needs_inspection = True
                 run(cmd, **run_kwargs)
+                needs_inspection = False
             except subprocess.TimeoutExpired:
                 if cname is not None:
                     _force_remove_container(cname, run)
@@ -938,7 +925,7 @@ def join(ticket, caps, mode, run=subprocess.run):
             if (
                 job_dir is not None
                 and subdirs is not None
-                and (cname is None or not _container_running(cname, run))
+                and (not needs_inspection or _container_running(cname, run) is False)
             ):
                 _cleanup_job_dir(job_dir, subdirs, image, extra_groups, run)
     elif mode == "native":

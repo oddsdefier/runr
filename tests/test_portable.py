@@ -356,6 +356,10 @@ class Portable(unittest.TestCase):
             observed = []
 
             def fake_run(args, **opts):
+                if args[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout="false", stderr=""
+                    )
                 if args[:3] == ["docker", "run", "--rm"]:
                     observed.append(list(args))
                     vols = [args[i + 1] for i, tok in enumerate(args) if tok == "-v"]
@@ -526,6 +530,10 @@ class Portable(unittest.TestCase):
 
             def fake_run(args, **opts):
                 calls.append(list(args))
+                if args[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout="false", stderr=""
+                    )
                 if args[:3] == ["docker", "run", "--rm"]:
                     raise subprocess.TimeoutExpired(args, opts["timeout"])
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -556,6 +564,31 @@ class Portable(unittest.TestCase):
                 )
             )
             self.assertEqual(list(base.iterdir()), [])
+
+    def test_docker_join_preserves_work_when_inspection_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def fake_run(args, **opts):
+                if args[:2] == ["docker", "run"]:
+                    raise subprocess.CalledProcessError(141, args)
+                if args[:2] == ["docker", "inspect"]:
+                    raise subprocess.TimeoutExpired(args, 15)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = dict(
+                cpu=3, ram_gib=8, disk_gib=10, gpu=False, arch="x86_64", docker=True
+            )
+            handoff = json.dumps(
+                dict(
+                    pool=self.pool,
+                    jit="FAKE_JIT",
+                    container_name="runr-abcdef012345",
+                    work_dir=tmp,
+                )
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(any(Path(tmp).iterdir()))
 
     def test_docker_join_waits_for_live_container_before_cleaning_work_dir_on_cli_drop(
         self,

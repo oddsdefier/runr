@@ -1583,8 +1583,8 @@ if 'python3 -IB' in cmd:
 
 	chain container_egress {
 		oifname "tailscale0" counter packets 0 bytes 0 drop
-		ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter packets 0 bytes 0 drop
-		ip6 daddr { fc00::/7, fe80::/10 } counter packets 0 bytes 0 drop
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter packets 0 bytes 0 drop
+		ip6 daddr { ::/128, ::1, ::ffff:0.0.0.0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10, fec0::/10, ff00::/8 } counter packets 0 bytes 0 drop
 	}
 }
 """
@@ -1615,8 +1615,8 @@ if 'python3 -IB' in cmd:
         )
         # Weak ruleset: egress rule accepts instead of dropping.
         weak_verdict = equivalent_nft.replace(
-            "192.168.0.0/16 } counter packets 0 bytes 0 drop",
-            "192.168.0.0/16 } counter packets 0 bytes 0 accept",
+            "240.0.0.0/4 } counter packets 0 bytes 0 drop",
+            "240.0.0.0/4 } counter packets 0 bytes 0 accept",
         )
         for label, bad_rules in (
             ("weak_input", weak_input),
@@ -1706,7 +1706,7 @@ if 'python3 -IB' in cmd:
         from runr.fleet.state import FleetStore
 
         docker_ps_out = (
-            "runr-111111111111|vm|widget\n"
+            "runr-111111111111|vm|widget|alex/widget\n"
             "runr-222222222222|other-member|other-pool\n"
             "runr-333333333333||other-pool\n"
             "runr-444444444444||\n"
