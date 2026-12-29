@@ -3,9 +3,30 @@
 import json
 import re
 import sys
+from pathlib import Path
 
 from runr import ASSETS, PACKAGE_ROOT
 from runr.permanent import PERMANENT_ASSETS
+
+
+def worker_script(files):
+    lines = []
+    for name, data in files.items():
+        if name.startswith("worker/") or name == "target":
+            lines.append(
+                f"cat > \"$stage/{Path(name).name}\" <<'CI_EOF'\n{data.rstrip()}\nCI_EOF"
+            )
+    script = (PERMANENT_ASSETS / "worker.sh.in").read_text()
+    return script.replace("# BUNDLE", "\n".join(lines))
+
+
+def bundle(a):
+    """Assemble the complete controller, worker, unit, and installer bundle."""
+    files = render(a)
+    files["install-worker.sh"] = worker_script(files)
+    if a.bootstrap:
+        files["bootstrap.sh"] = (PERMANENT_ASSETS / "bootstrap.sh").read_text()
+    return files
 
 
 def render(a):
