@@ -38,11 +38,17 @@ def evaluate_health(
     """Evaluate all operational SLO alerts, cost drift, API allowance, and security posture."""
     now = clock()
     alerts: list[dict[str, Any]] = []
-    state = store.load()
-    metrics = store.summarize_metrics(since_hours=since_hours)
+    providers = sorted(
+        {m.provider for m in fleet.members if m.mode == MemberMode.ORCHESTRATED}
+    )
+    snap = store.snapshot(
+        now=now, since_hours=since_hours, providers=providers, day=day
+    )
+    state = snap["state"]
+    metrics = snap["metrics"]
 
     # 1. Controller heartbeat (> 60s missing/stale)
-    hb = store.controller_heartbeat()
+    hb = snap["heartbeat"]
     hb_age: float | None = None
     if hb is not None and isinstance(hb.get("epoch"), (int, float)):
         hb_age = max(0.0, now - float(hb["epoch"]))
@@ -65,11 +71,11 @@ def evaluate_health(
 
     # 2. Unresolved worker ownership (> 5 minutes)
     unresolved: list[str] = []
-    for lease in store.expired_or_dead_leases(now=now, state=state):
+    for lease in snap["expired_leases"]:
         started = float(lease.get("started_at") or 0.0)
         if started == 0.0 or (now - started) > 300.0:
             unresolved.append(f"lease:{lease['lease_id']}({lease['member']})")
-    for name, info in store.orphaned_started_vms(state=state):
+    for name, info in snap["orphaned_vms"]:
         started = float((info.get("started_by_fleet") or {}).get("started_at") or 0.0)
         if started == 0.0 or (now - started) > 300.0:
             unresolved.append(f"vm:{name}")
@@ -83,9 +89,7 @@ def evaluate_health(
         )
 
     # 3. Failed shutdowns (immediate alert for recent vm_stop_failed)
-    recent_stop_failures = store.read_events(
-        since_hours=min(since_hours, 1.0), event="vm_stop_failed"
-    )
+    recent_stop_failures = snap["recent_stop_failures"]
     if recent_stop_failures:
         latest = recent_stop_failures[-1]
         alerts.append(
@@ -177,7 +181,7 @@ def evaluate_health(
         )
 
     # 7. Daily spending (> 80% of daily budget) and cost reconciliation drift
-    total_spend = store.daily_spend(day=day, state=state)
+    total_spend = snap["daily_spend_usd"]
     daily_budget = fleet.defaults.max_daily_usd
     if daily_budget > 0 and (total_spend / daily_budget) >= 0.80:
         pct = round((total_spend / daily_budget) * 100.0, 1)
@@ -189,13 +193,8 @@ def evaluate_health(
             }
         )
 
-    providers = sorted(
-        {m.provider for m in fleet.members if m.mode == MemberMode.ORCHESTRATED}
-    )
-    cost_reconciliation: dict[str, dict[str, Any]] = {}
-    for prov in providers:
-        recon = store.reconcile_cost(prov, day=day, state=state)
-        cost_reconciliation[prov] = recon
+    cost_reconciliation: dict[str, dict[str, Any]] = snap["cost_reconciliation"]
+    for prov, recon in cost_reconciliation.items():
         delta = recon.get("provider_delta_usd")
         drift = recon.get("drift_usd")
         estimated = float(recon.get("estimated_usd") or 0.0)

@@ -91,7 +91,7 @@ class Cursor:
 
     def execute(self, sql, params=()):
         # Only translate placeholders. libpq sends each value separately.
-        first, *parts = sql.split("%s")
+        first, *parts = sql.split("?")
         if len(parts) != len(params):
             raise ValueError("Incorrect PostgreSQL parameter count")
         query = first + "".join(f"${i}{part}" for i, part in enumerate(parts, 1))

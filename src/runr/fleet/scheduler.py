@@ -18,7 +18,6 @@ from runr import config as pool_config
 from runr import github
 from runr.fleet.auth import GitHubAppAuth
 from runr.fleet.drain import _Drain, pool_key
-from runr.fleet.ha import open_store
 from runr.fleet.models import (
     AuthError,
     CapacityError,
@@ -34,7 +33,7 @@ from runr.fleet.protocols import ManagedWorker, QueueSource
 from runr.fleet.provider import Provider
 from runr.fleet.providers import build_providers
 from runr.fleet.reconciler import FleetReconciler, preview_emergency_stop
-from runr.fleet.state import EmptyReadOnlyState, has_sqlite_state
+from runr.fleet.state import FleetStore, open_store
 
 
 class FleetCoordinator:
@@ -43,7 +42,7 @@ class FleetCoordinator:
     def __init__(
         self,
         fleet: FleetConfig,
-        store: Any | None = None,
+        store: FleetStore | None = None,
         providers: dict[str, Provider] | None = None,
         *,
         queue_fn: Callable[[dict[str, Any]], list[int]] = github.queued_jobs,
@@ -76,7 +75,7 @@ class FleetCoordinator:
         self._reconciler: FleetReconciler | None = None
 
     @property
-    def store(self) -> Any:
+    def store(self) -> FleetStore:
         if self._store is None:
             self._store = open_store(self.fleet)
         return self._store
@@ -284,14 +283,23 @@ class FleetCoordinator:
 
     def status(self, pools: list[dict[str, Any]] = ()) -> dict[str, Any]:
         self.refresh_github_auth()
-        state = self.store.load()
+        now = self._clock()
+        selected_members = self._select_members()
+        orchestrated_providers = sorted(
+            {
+                member.provider
+                for member in selected_members
+                if member.mode == MemberMode.ORCHESTRATED
+            }
+        )
+        snap = self.store.snapshot(now=now, providers=orchestrated_providers)
+        state = snap["state"]
         paused, pause_reason = (
             bool(state.get("paused")),
             str(state.get("pause_reason") or ""),
         )
-        now = self._clock()
-        expired = self.store.expired_or_dead_leases(now=now, state=state)
-        orphans = self.store.orphaned_started_vms(state=state)
+        expired = snap["expired_leases"]
+        orphans = snap["orphaned_vms"]
 
         pool_views: list[dict[str, Any]] = []
         runners_by_repo: dict[str, list[dict[str, Any]]] = {}
@@ -359,7 +367,7 @@ class FleetCoordinator:
         orchestrated_views: list[dict[str, Any]] = []
         native_views: list[dict[str, Any]] = []
 
-        for member in self._select_members():
+        for member in selected_members:
             if member.mode == MemberMode.ORCHESTRATED:
                 prov = self._provider(member)
                 if member.provider not in quotas:
@@ -443,21 +451,18 @@ class FleetCoordinator:
                         }
                     )
 
-        day_spend = self.store.daily_spend(state=state)
-        leader = self.store.current_leader("fleet-drain", now=now)
+        day_spend = snap["daily_spend_usd"]
+        leader = snap["leader"]
         return {
             "config": str(self.fleet.path),
             "storage_backend": self.fleet.storage.backend,
             "leader": asdict(leader) if leader is not None else None,
             "paused": paused,
             "pause_reason": pause_reason,
-            "controller_heartbeat": self.store.controller_heartbeat(),
+            "controller_heartbeat": snap["heartbeat"],
             "daily_spend_usd": round(day_spend, 4),
             "daily_budget_usd": self.fleet.defaults.max_daily_usd,
-            "cost_reconciliation": {
-                prov: self.store.reconcile_cost(prov, state=state)
-                for prov in sorted(quotas)
-            },
+            "cost_reconciliation": snap["cost_reconciliation"],
             "leases": list(state["leases"].values()),
             "active_leases": len(state.get("leases", {})),
             "stale_leases": len(expired),
@@ -473,15 +478,6 @@ class FleetCoordinator:
     ) -> None:
         return self.reconciler.release(lease, access=access, timeout=timeout)
 
-    def _preview_store(self) -> Any:
-        if (
-            self._store is None
-            and self.fleet.storage.backend == "sqlite"
-            and not has_sqlite_state()
-        ):
-            return EmptyReadOnlyState()
-        return self.store
-
     def reconcile(
         self,
         pools: list[dict[str, Any]] = (),
@@ -490,26 +486,6 @@ class FleetCoordinator:
         run_id: str | None = None,
         check_inventory: bool = False,
     ) -> dict[str, Any]:
-        if (
-            not apply
-            and self._store is None
-            and self.fleet.storage.backend == "sqlite"
-            and not has_sqlite_state()
-        ):
-            reconciler = FleetReconciler(
-                self.fleet,
-                EmptyReadOnlyState(),
-                self._provider,
-                list_runners_fn=self._authenticated_runners,
-                delete_runner_fn=self._delete_runner,
-                get_job_fn=self._get_job,
-                sleep=self._sleep,
-                clock=self._clock,
-                entry_point=self._entry_point,
-            )
-            return reconciler.reconcile(
-                pools, apply=False, run_id=run_id, check_inventory=check_inventory
-            )
         return self.reconciler.reconcile(
             pools, apply=apply, run_id=run_id, check_inventory=check_inventory
         )
@@ -564,7 +540,7 @@ class FleetCoordinator:
         members = self._select_members(member_names, orchestrated_only=True)
         lock_ctx = nullcontext() if dry_run else self.store.flock("fleet-drain")
         with lock_ctx:
-            store = self._preview_store() if dry_run else self.store
+            store = self.store
             paused, reason = store.is_paused()
             if paused:
                 raise PermanentError(
