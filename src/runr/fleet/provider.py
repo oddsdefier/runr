@@ -11,7 +11,7 @@ from abc import ABC
 from collections.abc import Callable
 from typing import Any
 
-from runr import ssh
+from runr import ssh, worker
 from runr.fleet.models import (
     AccessHandle,
     AuthError,
@@ -33,7 +33,7 @@ from runr.fleet.models import (
     redact,
 )
 
-CONTAINER_NAME_RE = re.compile(r"^runr-[0-9a-f]{12,32}$")
+CONTAINER_NAME_RE = worker.CONTAINER_NAME_RE
 
 
 def retry_transient[T](
@@ -248,8 +248,6 @@ def kill_managed_container(
         )
         timeout = 20
     else:
-        from runr import worker
-
         clean_dir = worker.validate_work_dir(work_dir)
         prefix = f"{clean_dir}/{container_name}-"
         quoted_prefix = shlex.quote(prefix)
@@ -313,15 +311,16 @@ def execute_ssh_docker_job(
     started = time.monotonic()
     cmd = ssh_cmd_for_access(access)
     try:
-        ssh.send_worker(
+        ssh.run_worker_job(
             cmd,
-            [pool],
+            pool,
+            jit,
             command,
-            jit=jit,
             container_name=container_name,
             timeout=timeout,
             work_dir=work_dir,
             member_name=member_name,
+            stream_to_stderr=True,
         )
         return JobOutcome(
             status=JobStatus.COMPLETED,
@@ -501,8 +500,10 @@ class DockerProvider(ManagedProvider):
         )
 
     def provision(self, member, pools, *, apply=False):
-        images = tuple(ssh.setup(member.target, pools=pools, apply=False)["images"])
         if not apply:
+            images = tuple(
+                ssh.setup(member.target, pools=pools, apply=False, ssh_cmd=[])["images"]
+            )
             return ProvisionResult(
                 mode="preview",
                 member=member.name,
@@ -512,9 +513,13 @@ class DockerProvider(ManagedProvider):
             )
         try:
             cmd = ssh_cmd_for_access(self.refresh_access(member))
-            ssh.prepare_host(cmd, self._command)
-            caps = ssh.check_host(
-                cmd, pools, self._command, work_dir=member.settings.get("work_dir")
+            applied = ssh.setup(
+                member.target,
+                pools=pools,
+                apply=True,
+                command=self._command,
+                ssh_cmd=cmd,
+                work_dir=member.settings.get("work_dir"),
             )
         except subprocess.SubprocessError as err:
             raise classify_ssh_failure(err) from None
@@ -523,8 +528,8 @@ class DockerProvider(ManagedProvider):
             member=member.name,
             provider=self.name,
             detail=f"Prepared {member.target}",
-            images=images,
-            caps=caps,
+            images=tuple(applied["images"]),
+            caps=applied["caps"],
         )
 
     def execute_job(

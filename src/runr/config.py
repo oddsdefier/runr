@@ -4,10 +4,9 @@ import argparse
 import hashlib
 import json
 import os
-import stat
 from pathlib import Path
 
-from runr import PACKAGE_ROOT, worker
+from runr import PACKAGE_ROOT, safety, worker
 
 DEFAULTS = {
     "image": "general",
@@ -35,30 +34,6 @@ def config_path():
     return local if local.is_file() else Path.home() / ".config/runr/pools.json"
 
 
-def _read_regular_file(
-    path, *, max_bytes, nofollow=True, require_non_empty=False, label="file"
-):
-    flags = os.O_RDONLY | os.O_NONBLOCK
-    if nofollow:
-        flags |= os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or (require_non_empty and info.st_size == 0)
-            or info.st_size > max_bytes
-        ):
-            raise ValueError(
-                f"{label} must be a {'non-empty ' if require_non_empty else ''}regular file <= {max_bytes} bytes: {path}"
-            )
-        raw = stream.read(max_bytes + 1)
-    if (require_non_empty and not raw) or len(raw) > max_bytes:
-        raise ValueError(
-            f"{label} must be a {'non-empty ' if require_non_empty else ''}regular file <= {max_bytes} bytes: {path}"
-        )
-    return raw.decode("utf-8")
-
-
 def _resolve_dockerfile(raw, base_dir):
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise ValueError("Set dockerfile to a readable file path")
@@ -79,7 +54,7 @@ def _resolve_dockerfile(raw, base_dir):
             if cur.is_symlink():
                 raise ValueError(f"Refusing symlink in dockerfile path: {cur}")
         candidate = cur
-    content = _read_regular_file(
+    content = safety.read_regular_file(
         candidate,
         max_bytes=MAX_DOCKERFILE_BYTES,
         nofollow=True,
@@ -94,7 +69,7 @@ def read_dockerfile(path, expected_hash):
     candidate = Path(path)
     if candidate.is_symlink():
         raise ValueError(f"Refusing symlinked dockerfile: {candidate}")
-    content = _read_regular_file(
+    content = safety.read_regular_file(
         candidate,
         max_bytes=MAX_DOCKERFILE_BYTES,
         nofollow=True,
@@ -115,7 +90,7 @@ def load_pool(path, name, *, colab=False, trusted_writers=None):
         if not path.is_file():
             raise ValueError(f"Use OWNER/REPO or define pool {name!r} in {path}")
         pools = json.loads(
-            _read_regular_file(
+            safety.read_regular_file(
                 path,
                 max_bytes=MAX_CONFIG_BYTES,
                 nofollow=False,

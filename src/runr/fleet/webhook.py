@@ -7,17 +7,16 @@ import hmac
 import ipaddress
 import json
 import os
-import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from runr import safety
 from runr.fleet.models import AuthError, PermanentError
 
 MAX_WEBHOOK_BYTES = 262144
 MAX_SECRET_BYTES = 4096
-TAILNET_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 def load_webhook_secret() -> str:
@@ -31,26 +30,16 @@ def load_webhook_secret() -> str:
         )
     path = Path(path_raw).expanduser()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise AuthError(f"Webhook secret file must be a regular file: {path}")
-            if info.st_uid != os.getuid() or (info.st_mode & 0o077):
-                raise AuthError(
-                    f"Webhook secret file must be owner-only (chmod 600): {path}"
-                )
-            if info.st_size == 0 or info.st_size > MAX_SECRET_BYTES:
-                raise AuthError(f"Webhook secret file size invalid: {path}")
-            raw = stream.read(MAX_SECRET_BYTES + 1)
-    except OSError as err:
-        raise AuthError(f"Webhook secret file unreadable: {path}: {err}") from None
-    if not raw or len(raw) > MAX_SECRET_BYTES:
-        raise AuthError(f"Webhook secret file size invalid: {path}")
-    try:
-        secret = raw.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        raise AuthError(f"Webhook secret file is not valid UTF-8: {path}") from None
+        secret = safety.read_regular_file(
+            path,
+            max_bytes=MAX_SECRET_BYTES,
+            nofollow=True,
+            owner_only=True,
+            require_non_empty=True,
+            label="Webhook secret file",
+        ).strip()
+    except (OSError, ValueError) as err:
+        raise AuthError(str(err)) from None
     if not secret:
         raise AuthError(f"Webhook secret file is empty: {path}")
     return secret
@@ -77,9 +66,7 @@ def parse_bind_address(bind: str) -> tuple[str, int]:
         raise PermanentError(
             f"Webhook bind host must be a loopback or Tailscale IP, got {host!r}"
         ) from None
-    if ip.is_unspecified or not (
-        ip.is_loopback or (isinstance(ip, ipaddress.IPv4Address) and ip in TAILNET_NET)
-    ):
+    if ip.is_unspecified or not (ip.is_loopback or safety.is_tailnet_ip(ip)):
         raise PermanentError(
             f"Refusing non-private webhook bind address {host!r}; bind to 127.0.0.1 or a Tailscale IP behind TLS."
         )

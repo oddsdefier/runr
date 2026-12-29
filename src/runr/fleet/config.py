@@ -10,8 +10,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
 
-from runr import config as pool_config
-from runr import ssh, worker
+from runr import safety, ssh, worker
 from runr.fleet.models import (
     Capabilities,
     FleetConfig,
@@ -47,7 +46,7 @@ FORBIDDEN_SECRET_KEYS = frozenset(
         "jit_config",
     }
 )
-MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+MEMBER_NAME_RE = worker.MEMBER_NAME_RE
 ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 BOAT_SANDBOX_RE = re.compile(r"^bx_[a-zA-Z0-9_-]{4,64}$")
 ALLOWED_TOP_KEYS = frozenset(
@@ -572,7 +571,7 @@ def load_fleet(path: Path | None = None) -> FleetConfig:
             f"Fleet configuration not found at {target}. Run 'runr fleet init --apply' or set RUNR_FLEET_CONFIG."
         )
     try:
-        raw_text = pool_config._read_regular_file(
+        raw_text = safety.read_regular_file(
             target,
             max_bytes=MAX_FLEET_CONFIG_BYTES,
             nofollow=True,
@@ -580,7 +579,7 @@ def load_fleet(path: Path | None = None) -> FleetConfig:
             label="Fleet configuration",
         )
         data = json.loads(raw_text)
-    except (ValueError, json.JSONDecodeError) as err:
+    except (OSError, ValueError, json.JSONDecodeError) as err:
         raise PermanentError(f"Invalid fleet configuration {target}: {err}") from None
 
     if not isinstance(data, dict):

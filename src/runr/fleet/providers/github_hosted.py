@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import fnmatch
 import time
 from collections.abc import Callable
 from typing import Any
 
-from runr import github
+from runr import github, safety
 from runr.fleet.models import (
     MemberMode,
     MemberSpec,
@@ -20,13 +19,8 @@ from runr.fleet.provider import NativeProvider
 
 
 def _iso_age_seconds(value: Any, now: float) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        ts = dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        return max(0.0, now - ts)
-    except ValueError:
-        return None
+    ts = safety.parse_iso_epoch(value)
+    return max(0.0, now - ts) if ts is not None else None
 
 
 def _matches_any_label(job_labels: list[str], patterns: tuple[str, ...]) -> bool:

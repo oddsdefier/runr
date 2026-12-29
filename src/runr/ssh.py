@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from runr import ASSETS, PACKAGE_ROOT, config, github, lock, worker
+from runr import ASSETS, PACKAGE_ROOT, config, github, lock, safety, worker
 
 REMOTE_WORKER = """
 import hashlib, json, pathlib, runpy, subprocess, sys, tempfile, pwd, os
@@ -55,15 +55,79 @@ def controller_id():
     return hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()
 
 
-def _sanitize_pool(pool):
-    # Strip controller-local filesystem paths before sending pool metadata to a worker.
-    return {k: v for k, v in pool.items() if k != "dockerfile"}
-
-
 def _recipe_source(pool, profile):
     if pool["image"] == "custom":
         return config.read_dockerfile(pool["dockerfile"], pool["dockerfile_hash"])
     return (ASSETS / "images" / f"{profile}.Dockerfile").read_text()
+
+
+def _worker_payload(pools, *, work_dir=None):
+    if work_dir is not None:
+        work_dir = worker.validate_work_dir(work_dir)
+    files = {"worker.py": (PACKAGE_ROOT / "worker.py").read_text()}
+    for pool in pools:
+        profile = worker.validate_pool(pool)
+        recipe = f"images/{profile}.Dockerfile"
+        if recipe not in files:
+            files[recipe] = _recipe_source(pool, profile)
+    wire_pools = [safety.wire_pool(pool) for pool in pools]
+    data = {"files": files, "pools": wire_pools, "controller": controller_id()}
+    if work_dir is not None:
+        data["work_dir"] = work_dir
+    return data, wire_pools, work_dir
+
+
+def probe_host(ssh, pools, command, *, work_dir=None, timeout=None):
+    """Probe remote host resources and pre-build required pool images."""
+    data, _, _ = _worker_payload(pools, work_dir=work_dir)
+    effective_timeout = timeout if timeout is not None else (1800 if pools else 45)
+    return command(
+        [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
+        input=json.dumps(data),
+        text=True,
+        check=True,
+        stdout=subprocess.PIPE,
+        timeout=effective_timeout,
+    )
+
+
+def run_worker_job(
+    ssh,
+    pool,
+    jit,
+    command,
+    *,
+    container_name=None,
+    timeout=None,
+    work_dir=None,
+    member_name=None,
+    stream_to_stderr=False,
+):
+    """Run one disposable Docker worker job on a verified SSH host."""
+    data, wire_pools, clean_work_dir = _worker_payload([pool], work_dir=work_dir)
+    ticket = {"pool": wire_pools[0], "jit": jit}
+    if container_name is not None:
+        ticket["container_name"] = container_name
+        if timeout is not None:
+            ticket["timeout_seconds"] = int(timeout)
+    if clean_work_dir is not None:
+        ticket["work_dir"] = clean_work_dir
+    if member_name is not None:
+        ticket["member_name"] = member_name
+    data["ticket"] = ticket
+    effective_timeout = (
+        int(timeout) + 90
+        if timeout is not None and container_name is not None
+        else (timeout if timeout is not None else 3600)
+    )
+    return command(
+        [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
+        input=json.dumps(data),
+        text=True,
+        check=True,
+        stdout=sys.stderr if stream_to_stderr else None,
+        timeout=effective_timeout,
+    )
 
 
 def send_worker(
@@ -77,47 +141,18 @@ def send_worker(
     work_dir=None,
     member_name=None,
 ):
-    if work_dir is not None:
-        work_dir = worker.validate_work_dir(work_dir)
-    files = {"worker.py": (PACKAGE_ROOT / "worker.py").read_text()}
-    for pool in pools:
-        profile = worker.validate_pool(pool)
-        recipe = f"images/{profile}.Dockerfile"
-        if recipe not in files:
-            files[recipe] = _recipe_source(pool, profile)
-    wire_pools = [_sanitize_pool(pool) for pool in pools]
-    data = {"files": files, "pools": wire_pools, "controller": controller_id()}
-    if work_dir is not None:
-        data["work_dir"] = work_dir
-    if jit is not None:
-        ticket = {"pool": wire_pools[0], "jit": jit}
-        if container_name is not None:
-            ticket["container_name"] = container_name
-            if timeout is not None:
-                ticket["timeout_seconds"] = int(timeout)
-        if work_dir is not None:
-            ticket["work_dir"] = work_dir
-        if member_name is not None:
-            ticket["member_name"] = member_name
-        data["ticket"] = ticket
-    effective_timeout = (
-        int(timeout) + 90
-        if timeout is not None and jit is not None and container_name is not None
-        else (
-            timeout
-            if timeout is not None
-            else (3600 if jit is not None else (1800 if pools else 45))
-        )
-    )
-    return command(
-        [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
-        input=json.dumps(data),
-        text=True,
-        check=True,
-        stdout=sys.stderr
-        if container_name
-        else (subprocess.PIPE if jit is None else None),
-        timeout=effective_timeout,
+    if jit is None:
+        return probe_host(ssh, pools, command, work_dir=work_dir, timeout=timeout)
+    return run_worker_job(
+        ssh,
+        pools[0],
+        jit,
+        command,
+        container_name=container_name,
+        timeout=timeout,
+        work_dir=work_dir,
+        member_name=member_name,
+        stream_to_stderr=container_name is not None,
     )
 
 
@@ -226,7 +261,7 @@ def prepare_host(ssh, command):
 
 
 def check_host(ssh, pools, command, *, work_dir=None):
-    probe = send_worker(ssh, pools, command, work_dir=work_dir)
+    probe = probe_host(ssh, pools, command, work_dir=work_dir)
     caps = json.loads(probe.stdout)
     if caps.get("arch") not in ("x86_64", "aarch64") or caps.get("docker") is not True:
         raise ValueError("Host needs Linux x86_64/arm64 and Docker access")
@@ -235,8 +270,17 @@ def check_host(ssh, pools, command, *, work_dir=None):
     return caps
 
 
-def setup(target, pools=(), apply=False, command=subprocess.run):
-    validate_target(target)
+def setup(
+    target,
+    pools=(),
+    apply=False,
+    command=subprocess.run,
+    *,
+    ssh_cmd=None,
+    work_dir=None,
+):
+    if ssh_cmd is None:
+        validate_target(target)
     projects = []
     for pool in pools:
         if "exclusive_label" in pool:
@@ -247,9 +291,9 @@ def setup(target, pools=(), apply=False, command=subprocess.run):
     images = [worker.image_tag(project) for project in projects]
     if not apply:
         return {"mode": "preview", "target": target, "images": images}
-    ssh = ssh_command(target)
-    prepare_host(ssh, command)
-    caps = check_host(ssh, pools, command)
+    cmd = ssh_command(target) if ssh_cmd is None else ssh_cmd
+    prepare_host(cmd, command)
+    caps = check_host(cmd, pools, command, work_dir=work_dir)
     return {"mode": "applied", "target": target, "caps": caps, "images": images}
 
 
@@ -289,7 +333,7 @@ def run(
         on_registered=registered.append,
     )
     try:
-        send_worker(ssh, [pool], command, jit)
+        run_worker_job(ssh, pool, jit, command)
     except BaseException:
         if registered:
             github.delete_runner(pool["repo"], registered[0])

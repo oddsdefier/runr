@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import math
@@ -21,6 +20,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from runr import safety
 from runr.fleet.models import (
     AuthError,
     FleetConfig,
@@ -562,26 +562,18 @@ class _SqliteBackend(_SqlBackend):
             ):
                 yield
             return
-        self._ensure_dir()
         safe = hashlib.sha256(scope.encode()).hexdigest()[:16]
-        lock_file = self.root / f"{safe}.lock"
-        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a+") as handle:
-            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                fcntl.flock(handle, flags)
-            except BlockingIOError:
-                raise PermanentError(
-                    f"Another runr fleet process already holds lock {scope!r}"
-                ) from None
-            handle.seek(0)
-            handle.truncate()
-            handle.write(f"{os.getpid()}\n")
-            handle.flush()
-            try:
+        try:
+            with safety.advisory_lock(
+                self.root,
+                f"{safe}.lock",
+                blocking=blocking,
+                pid_body=True,
+                busy_message=f"Another runr fleet process already holds lock {scope!r}",
+            ):
                 yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        except (BlockingIOError, ValueError) as err:
+            raise PermanentError(str(err)) from None
 
     def is_lease_dead(self, lease: dict[str, Any], ts: float) -> bool:
         pid = lease.get("pid")

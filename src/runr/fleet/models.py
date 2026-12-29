@@ -2,35 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-_SECRET_PATTERNS = re.compile(
-    r"(?i)(?:"
-    r"Bearer\s+[A-Za-z0-9._~+/=-]+"
-    r"|Authorization:\s*\S+(?:\s+\S+)?"
-    r"|ya29\.[A-Za-z0-9._-]+"
-    r"|gh[pousr]_[A-Za-z0-9_]+"
-    r"|github_pat_[A-Za-z0-9_]+"
-    r"|tskey-[A-Za-z0-9_-]+"
-    r"|(?:boat|bxk|sk_live|sk_test)_[A-Za-z0-9_-]{8,}"
-    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-    r"|ACTIONS_RUNNER_INPUT_JITCONFIG=\S+"
-    r")"
-)
-
-
-def redact(text: str, *, max_len: int = 400) -> str:
-    """Strip credentials and tokens from logs or error details."""
-    if not isinstance(text, str):
-        text = str(text)
-    cleaned = _SECRET_PATTERNS.sub("[redacted]", text)
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 3] + "..."
-    return cleaned
+from runr.safety import HttpsPostError, redact
 
 
 class MemberMode(StrEnum):
@@ -114,6 +91,18 @@ class PermanentError(FleetError):
 class StaleLeaderError(FleetError):
     code = "stale_leader"
     retryable = False
+
+
+def fleet_error_from_https(err: HttpsPostError) -> FleetError:
+    """Map a generic HTTPS POST failure into the fleet error hierarchy."""
+    msg = str(err)
+    if err.kind == "auth":
+        return AuthError(msg)
+    if err.kind == "rate_limit":
+        return RateLimitError(msg, retry_after=err.retry_after)
+    if err.kind == "transient":
+        return TransientError(msg)
+    return PermanentError(msg)
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from runr import PACKAGE_ROOT, config, github, lock
+from runr import PACKAGE_ROOT, config, github, lock, safety
 
 
 def detect_auth(choice):
@@ -80,8 +80,9 @@ def main(argv):
                 )
                 source = (PACKAGE_ROOT / "worker.py").read_text()
                 jit = github.dispatch(pool, on_registered=registered.append)
-                wire_pool = {k: v for k, v in pool.items() if k != "dockerfile"}
-                json.dump({"pool": wire_pool, "worker": source, "jit": jit}, out)
+                json.dump(
+                    {"pool": safety.wire_pool(pool), "worker": source, "jit": jit}, out
+                )
         except BaseException:
             if registered:
                 github.delete_runner(pool["repo"], registered[0])
@@ -146,8 +147,7 @@ def run(
         )
 
     directory = "/tmp/" + name
-    wire_pool = {k: v for k, v in pool.items() if k != "dockerfile"}
-    pool_json = json.dumps(wire_pool)
+    pool_json = json.dumps(safety.wire_pool(pool))
     setup = f"""
 import json, runpy, pathlib
 worker = runpy.run_path('/content/worker.py')
@@ -224,23 +224,6 @@ def _step_name(error):
     return type(error).__name__
 
 
-_SECRET_PATTERNS = re.compile(
-    r"(?i)(?:"
-    r"Bearer\s+[A-Za-z0-9._~+/=-]+"
-    r"|ya29\.[A-Za-z0-9._-]+"
-    r"|gh[pousr]_[A-Za-z0-9_]+"
-    r"|github_pat_[A-Za-z0-9_]+"
-    r"|tskey-[A-Za-z0-9_-]+"
-    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-    r"|ACTIONS_RUNNER_INPUT_JITCONFIG=\S+"
-    r")"
-)
-
-
-def _sanitize_detail(text):
-    return _SECRET_PATTERNS.sub("[redacted]", text)[:200]
-
-
 def main_entry(argv=None):
     os.umask(0o077)
     sys.dont_write_bytecode = True
@@ -257,7 +240,7 @@ def main_entry(argv=None):
                 line.strip() for line in str(error.stderr).splitlines() if line.strip()
             ]
             if lines:
-                detail = f" ({_sanitize_detail(lines[-1])})"
+                detail = f" ({safety.redact(lines[-1], max_len=200)})"
         sys.exit(
             f"Colab stopped ({step}){detail}. Check colab usage, queue, access and active runtimes."
         )

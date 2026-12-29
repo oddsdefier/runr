@@ -2,25 +2,15 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import time
 from collections.abc import Callable
 from typing import Any
 
 from runr import config as pool_config
-from runr import github
+from runr import github, safety
 from runr.fleet.config import audit_security_posture
 from runr.fleet.models import FleetConfig, MemberMode, redact
 from runr.fleet.state import FleetStore
-
-
-def _iso_to_epoch(value: Any) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
 
 
 def evaluate_health(
@@ -137,7 +127,7 @@ def evaluate_health(
                 continue
             if {v.lower() for v in job.get("labels", [])} != required:
                 continue
-            created = _iso_to_epoch(job.get("created_at"))
+            created = safety.parse_iso_epoch(job.get("created_at"))
             if created is None:
                 continue
             age = max(0.0, now - created)
