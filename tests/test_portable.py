@@ -518,6 +518,45 @@ class Portable(unittest.TestCase):
         self.assertIn(f"runr.repo={self.pool['repo']}", cmd)
         self.assertIn("runr.member=worker-a", cmd)
 
+    def test_docker_join_timeout_kills_container_and_cleans_work_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            calls = []
+
+            def fake_run(args, **opts):
+                calls.append(list(args))
+                if args[:3] == ["docker", "run", "--rm"]:
+                    raise subprocess.TimeoutExpired(args, opts["timeout"])
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "timeout_seconds": 30,
+                    "work_dir": str(base),
+                }
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(
+                any(
+                    c[:3] == ["docker", "rm", "-f"] and "runr-abcdef012345" in c
+                    for c in calls
+                )
+            )
+            self.assertEqual(list(base.iterdir()), [])
+
     def test_arm64_pool_uses_arm64_label_and_accepts_aarch64(self):
         pool = dict(self.pool, arch="arm64")
         self.assertEqual(

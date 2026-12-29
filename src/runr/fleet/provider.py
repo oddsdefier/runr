@@ -230,17 +230,56 @@ def kill_managed_container(
     access: AccessHandle,
     container_name: str,
     *,
+    work_dir: str | None = None,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> bool:
     if not CONTAINER_NAME_RE.fullmatch(container_name):
         raise PermanentError(
             f"Refusing to kill non-managed container: {container_name!r}"
         )
-    cmd = [
-        *ssh_cmd_for_access(access),
-        f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{shlex.quote(container_name)}$) "
-        '&& { [ -z "$ids" ] || docker rm -f "$ids"; }',
-    ]
+    quoted_name = shlex.quote(container_name)
+    if work_dir is None:
+        script = (
+            f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{quoted_name}$) "
+            '&& { [ -z "$ids" ] || docker rm -f "$ids"; }'
+        )
+        timeout = 20
+    else:
+        from runr import worker
+
+        clean_dir = worker.validate_work_dir(work_dir)
+        prefix = f"{clean_dir}/{container_name}-"
+        quoted_prefix = shlex.quote(prefix)
+        script = (
+            f"ids=$(docker ps -aq --filter label=runr.managed=1 --filter name=^/{quoted_name}$); "
+            'img=""; '
+            'if [ -n "$ids" ]; then '
+            "img=$(docker inspect --format '{{.Config.Image}}' $ids 2>/dev/null | head -n1); "
+            "docker rm -f $ids; "
+            "fi; "
+            f"for d in {quoted_prefix}*; do "
+            '[ -L "$d" ] && continue; [ -d "$d" ] || continue; '
+            'rm -rf -- "$d" 2>/dev/null || true; '
+            'if [ -d "$d" ]; then '
+            "if [ -z \"$img\" ]; then img=$(docker images --format '{{.Repository}}:{{.Tag}}' 'runr-*' | head -n1); fi; "
+            'if [ -n "$img" ]; then '
+            'garg=""; [ "$(id -u)" -ne 0 ] && [ "$(id -g)" -ne 0 ] && garg="--group-add $(id -g)"; '
+            'mounts=""; targets=""; '
+            "for sub in work cache tmp; do "
+            '[ -d "$d/$sub" ] && [ ! -L "$d/$sub" ] && mounts="$mounts -v $d/$sub:/cleanup/$sub" && targets="$targets /cleanup/$sub"; '
+            "done; "
+            'if [ -n "$mounts" ]; then '
+            "docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128 --user=runner $garg $mounts "
+            '--entrypoint=/bin/sh "$img" -ec '
+            '\'chmod -R u+w "$@" 2>/dev/null || true; for t in "$@"; do rm -rf "$t"/* "$t"/.[!.]* "$t"/..?*; done\' -- $targets >/dev/null 2>&1 || true; '
+            "fi; "
+            "fi; "
+            'rm -rf -- "$d"; '
+            "fi; "
+            "done"
+        )
+        timeout = 60
+    cmd = [*ssh_cmd_for_access(access), script]
     try:
         command(
             cmd,
@@ -248,7 +287,7 @@ def kill_managed_container(
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=20,
+            timeout=timeout,
         )
         return True
     except (OSError, subprocess.SubprocessError):
@@ -296,12 +335,19 @@ def execute_ssh_docker_job(
     except subprocess.CalledProcessError as err:
         elapsed = round(time.monotonic() - started, 3)
         stderr = redact(str(err.stderr or ""), max_len=240)
-        if err.returncode == 255:
+        if err.returncode == 124:
+            return JobOutcome(
+                status=JobStatus.TIMEOUT,
+                exit_code=124,
+                duration_seconds=elapsed,
+                detail=f"Job exceeded max_job_seconds ({timeout}s)",
+            )
+        if err.returncode == 255 or err.returncode < 0:
             return JobOutcome(
                 status=JobStatus.TRANSPORT_LOST,
-                exit_code=255,
+                exit_code=err.returncode,
                 duration_seconds=elapsed,
-                detail=stderr or "SSH connection dropped (exit 255)",
+                detail=stderr or f"SSH connection dropped (exit {err.returncode})",
             )
         return JobOutcome(
             status=JobStatus.FAILED,
@@ -502,4 +548,9 @@ class DockerProvider(ManagedProvider):
     def cancel_job(
         self, member: MemberSpec, access: AccessHandle, container_name: str
     ) -> bool:
-        return kill_managed_container(access, container_name, command=self._command)
+        return kill_managed_container(
+            access,
+            container_name,
+            work_dir=member.settings.get("work_dir"),
+            command=self._command,
+        )

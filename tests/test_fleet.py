@@ -1754,3 +1754,62 @@ if 'python3 -IB' in cmd:
         self.assertEqual(stray_names, ["runr-111111111111", "runr-444444444444"])
         self.assertFalse(any("runr-222222222222" in cmd for cmd in killed))
         self.assertFalse(any("runr-333333333333" in cmd for cmd in killed))
+
+    def test_timeout_grace_exit_124_signal_transport_lost_and_cancel_work_dir_cleanup(
+        self,
+    ):
+        from runr.config import load_pool
+        from runr.fleet.models import AccessHandle, JobStatus
+        from runr.fleet.provider import execute_ssh_docker_job, kill_managed_container
+
+        access = AccessHandle(ssh_target="build-vm")
+        pool = load_pool(self.home / "pools.json", REPO)
+        seen_timeouts = []
+
+        def fake_exit_124(args, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            payload = json.loads(kwargs["input"])
+            self.assertEqual(payload["ticket"]["timeout_seconds"], 35)
+            raise subprocess.CalledProcessError(124, args, stderr="timed out")
+
+        outcome_timeout = execute_ssh_docker_job(
+            access,
+            pool,
+            "FAKE_JIT",
+            container_name="runr-abcdef012345",
+            timeout=35,
+            command=fake_exit_124,
+        )
+        self.assertEqual(outcome_timeout.status, JobStatus.TIMEOUT)
+        self.assertEqual(seen_timeouts, [125])
+
+        def fake_sigkill(args, **kwargs):
+            raise subprocess.CalledProcessError(-9, args, stderr="")
+
+        outcome_sig = execute_ssh_docker_job(
+            access,
+            pool,
+            "FAKE_JIT",
+            container_name="runr-abcdef012345",
+            timeout=35,
+            command=fake_sigkill,
+        )
+        self.assertEqual(outcome_sig.status, JobStatus.TRANSPORT_LOST)
+
+        cancel_cmds = []
+
+        def fake_cancel(args, **kwargs):
+            cancel_cmds.append(args[-1])
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        self.assertTrue(
+            kill_managed_container(
+                access,
+                "runr-abcdef012345",
+                work_dir="/mnt/ci-work",
+                command=fake_cancel,
+            )
+        )
+        self.assertEqual(len(cancel_cmds), 1)
+        self.assertIn("/mnt/ci-work/runr-abcdef012345-", cancel_cmds[0])
+        self.assertIn("docker rm -f", cancel_cmds[0])

@@ -14,7 +14,7 @@ from pathlib import Path
 from runr import ASSETS, PACKAGE_ROOT, config, github, lock, worker
 
 REMOTE_WORKER = """
-import hashlib, json, pathlib, runpy, sys, tempfile, pwd, os
+import hashlib, json, pathlib, runpy, subprocess, sys, tempfile, pwd, os
 os.umask(0o077)
 data = json.load(sys.stdin)
 identity = pathlib.Path("/etc/machine-id").read_bytes()
@@ -37,7 +37,10 @@ with tempfile.TemporaryDirectory() as tmp:
     work_dir = data.get('work_dir')
     caps = worker['probe'](work_dir=work_dir) if work_dir is not None else worker['probe']()
     if 'ticket' in data:
-        worker['join'](json.dumps(data['ticket']), caps, 'docker')
+        try:
+            worker['join'](json.dumps(data['ticket']), caps, 'docker')
+        except subprocess.TimeoutExpired:
+            sys.exit(124)
     else:
         if not caps['docker']:
             raise RuntimeError("Docker unavailable")
@@ -98,9 +101,13 @@ def send_worker(
             ticket["member_name"] = member_name
         data["ticket"] = ticket
     effective_timeout = (
-        timeout
-        if timeout is not None
-        else (3600 if jit is not None else (1800 if pools else 45))
+        int(timeout) + 90
+        if timeout is not None and jit is not None and container_name is not None
+        else (
+            timeout
+            if timeout is not None
+            else (3600 if jit is not None else (1800 if pools else 45))
+        )
     )
     return command(
         [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
