@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from runr import __version__, config, github, invite, ssh, worker
+from runr.fleet import cli as fleet_cli
 from runr.fleet.models import FleetError
 from runr.permanent import install as permanent_install
 
@@ -133,14 +134,11 @@ Run runr COMMAND --help for options.""")
         worker.main(argv)
         return
 
-    if action == "fleet":
-        from runr.fleet.cli import main as fleet_main
-
-        return fleet_main(args)
     commands = {
         "workflow": config.workflow_main,
         "setup": ssh.setup_main,
         "remote": ssh.main,
+        "fleet": fleet_cli.main,
         "offer": invite.main,
         "status": github.status_main,
         "cleanup": github.cleanup_main,

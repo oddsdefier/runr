@@ -355,6 +355,7 @@ class _Drain:
                 operation="start",
                 deadline=started + 180.0,
                 now=started,
+                require_fence_token=self.fence_token or None,
             )
             wake_res = self.c.wake(
                 m,
@@ -402,6 +403,7 @@ class _Drain:
             target=m.target,
             operation="ready",
             now=self.clock(),
+            require_fence_token=self.fence_token or None,
         )
         self.event(
             "member_ready",
@@ -499,6 +501,7 @@ class _Drain:
             operation="register",
             deadline=self.clock() + 90.0,
             now=self.clock(),
+            require_fence_token=self.fence_token or None,
         )
         self._upsert_lease_fenced(
             lease_record("registering", runner_id=None, container_started=False)
@@ -549,6 +552,7 @@ class _Drain:
             deadline=self.clock() + timeout,
             result=f"runner={slot.runner}",
             now=self.clock(),
+            require_fence_token=self.fence_token or None,
         )
         self._upsert_lease_fenced(
             lease_record("running", runner_id=slot.runner, container_started=True)
@@ -635,14 +639,20 @@ class _Drain:
             if status == JobStatus.COMPLETED:
                 self.store.close_lease(lease_id, status.value)
             else:
-                self.store.set_worker_state(
-                    m.name,
-                    WorkerState.CLEANING,
-                    provider=m.provider,
-                    target=m.target,
-                    operation="release",
-                    now=self.clock(),
-                )
+                if not self.leadership_lost:
+                    try:
+                        self.store.set_worker_state(
+                            m.name,
+                            WorkerState.CLEANING,
+                            provider=m.provider,
+                            target=m.target,
+                            operation="release",
+                            now=self.clock(),
+                            require_fence_token=self.fence_token or None,
+                        )
+                    except StaleLeaderError:
+                        self.leadership_lost = True
+                        self.shutdown.set()
                 try:
                     saved_lease = self.store.load()["leases"].get(lease_id)
                     if (
@@ -681,7 +691,7 @@ class _Drain:
             self.store.record_member_success(m.name)
         elif status != JobStatus.CANCELLED or slot.cancelled:
             self.error(f"{m.name}: {outcome.detail or status.value}")
-            if limited:
+            if limited or self.leadership_lost:
                 return
             self.blocked.add(m.name)
             if self.store.record_member_failure(
@@ -693,30 +703,41 @@ class _Drain:
             ):
                 self.event("circuit_opened", member=m.name, provider=m.provider)
 
+    def _assert_close_authorized(self, name: str, host: _Host) -> None:
+        if self.leadership_lost:
+            raise StaleLeaderError(f"Leadership lost before closing {name}")
+
+        def _check(state: dict[str, Any]) -> None:
+            if any(
+                record["member"] == name for record in state.get("leases", {}).values()
+            ):
+                raise PermanentError(
+                    "Lease still open. Run 'runr fleet reconcile' before reusing this host."
+                )
+            started = state.get("members", {}).get(name, {}).get("started_by_fleet")
+            if isinstance(started, dict):
+                if started.get("run_id") != self.report["run_id"] or (
+                    self.fence_token and started.get("fence_token") != self.fence_token
+                ):
+                    raise StaleLeaderError(
+                        f"Worker {name} is now owned by another controller"
+                    )
+
+        self.store.update(_check, require_fence_token=self.fence_token or None)
+
     def close(self, name: str) -> None:
         with self._report_lock:
             host = self.hosts.pop(name, None)
         if host is None or self.leadership_lost:
             return
-        if self.c.fleet.storage.backend == "postgres":
-            owner = self.store.current_leader()
-            if owner is None or owner.fence_token != self.fence_token:
-                self.leadership_lost = True
-                self.shutdown.set()
-                return
         m = host.member
         provider = self.c._provider(m)
         should_stop = m.idle_stop_policy == IdleStopPolicy.ALWAYS or (
             host.owned and m.idle_stop_policy == IdleStopPolicy.IF_STARTED
         )
+        fence = self.fence_token or None
         try:
-            if any(
-                record["member"] == name
-                for record in self.store.load()["leases"].values()
-            ):
-                raise PermanentError(
-                    "Lease still open. Run 'runr fleet reconcile' before reusing this host."
-                )
+            self._assert_close_authorized(name, host)
             if should_stop and not self.keep_warm:
                 self.store.set_worker_state(
                     name,
@@ -726,8 +747,14 @@ class _Drain:
                     operation="stop",
                     deadline=self.clock() + 120.0,
                     now=self.clock(),
+                    require_fence_token=fence,
                 )
-                result = retry_transient(lambda: provider.stop(m), sleep=self.c._sleep)
+
+                def _stop_owned():
+                    self._assert_close_authorized(name, host)
+                    return provider.stop(m)
+
+                result = retry_transient(_stop_owned, sleep=self.c._sleep)
                 with self._report_lock:
                     self.report["stopped_members"].append(asdict(result))
                 self.store.set_worker_state(
@@ -740,6 +767,7 @@ class _Drain:
                     operation="stop",
                     result=result.state,
                     now=self.clock(),
+                    require_fence_token=fence,
                 )
             else:
                 self.store.set_worker_state(
@@ -749,24 +777,40 @@ class _Drain:
                     target=m.target,
                     operation="idle",
                     now=self.clock(),
+                    require_fence_token=fence,
                 )
             if host.owned:
-                self.store.clear_vm_started(name)
+                self.store.clear_vm_started(
+                    name,
+                    run_id=self.report["run_id"],
+                    fence_token=fence,
+                    require_fence_token=fence,
+                )
+        except StaleLeaderError:
+            self.leadership_lost = True
+            self.shutdown.set()
+            return
         except Exception as err:
             with self._report_lock:
                 self.blocked.add(name)
                 self.report["stop_errors"].append(
                     dict(member=name, provider=m.provider, error=redact(str(err)))
                 )
-            self.store.set_worker_state(
-                name,
-                WorkerState.UNKNOWN,
-                provider=m.provider,
-                target=m.target,
-                operation="stop",
-                result=redact(str(err), max_len=200),
-                now=self.clock(),
-            )
+            try:
+                self.store.set_worker_state(
+                    name,
+                    WorkerState.UNKNOWN,
+                    provider=m.provider,
+                    target=m.target,
+                    operation="stop",
+                    result=redact(str(err), max_len=200),
+                    now=self.clock(),
+                    require_fence_token=fence,
+                )
+            except StaleLeaderError:
+                self.leadership_lost = True
+                self.shutdown.set()
+                return
             self.event(
                 "vm_stop_failed", member=name, provider=m.provider, error=str(err)
             )

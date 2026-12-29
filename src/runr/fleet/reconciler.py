@@ -260,7 +260,15 @@ class FleetReconciler:
                         now=self._clock(),
                     )
                     self._provider(member).stop(member)
-                    self.store.clear_vm_started(name)
+                    self.store.clear_vm_started(
+                        name,
+                        run_id=owner.get("run_id") if isinstance(owner, dict) else None,
+                        fence_token=(
+                            owner.get("fence_token")
+                            if isinstance(owner, dict)
+                            else None
+                        ),
+                    )
                     self.store.set_worker_state(
                         name,
                         WorkerState.STOPPED,
@@ -291,8 +299,28 @@ class FleetReconciler:
                     pre = prov.health(member)
                     if pre.state == "stopped":
                         continue
-                    access = prov.refresh_access(member)
-                    health = prov.health(member, access=access)
+                    if not pre.healthy:
+                        raise PermanentError(
+                            pre.error or f"Host unhealthy (state={pre.state})"
+                        )
+                    if apply:
+                        access = prov.refresh_access(member)
+                        health = prov.health(member, access=access)
+                    else:
+                        cached = getattr(type(prov), "cached_access", None)
+                        access = cached(prov, member) if cached is not None else None
+                        if access is not None:
+                            health = prov.health(member, access=access)
+                        elif pre.caps is not None or pre.active_containers:
+                            health = pre
+                        else:
+                            raise PermanentError(
+                                "Preview cannot refresh host SSH access; pass --apply to inspect containers"
+                            )
+                    if not health.healthy:
+                        raise PermanentError(
+                            health.error or f"Host unhealthy (state={health.state})"
+                        )
                     for cname in health.active_containers:
                         # Registration intent precedes both Docker and GitHub discovery.
                         if any(

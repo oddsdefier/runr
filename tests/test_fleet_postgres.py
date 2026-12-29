@@ -239,3 +239,190 @@ class CompetingControllers(unittest.TestCase):
         self.assertTrue(observed)
         self.assertIsNotNone(observed[0])
         self.assertIsNone(self.b.current_leader())
+
+    def test_old_controller_does_not_stop_newly_leased_worker_after_failover(self):
+        from runr.fleet.models import HealthReport, JobOutcome, JobStatus, StartResult
+
+        path = self.root / "fleet.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(
+                            name="vm",
+                            provider="ssh",
+                            target="build",
+                            pools=["alex/widget"],
+                            idle_stop_policy="always",
+                        )
+                    ],
+                )
+            )
+        )
+        fleet = load_fleet(path)
+        fleet = replace(
+            fleet,
+            storage=replace(fleet.storage, backend="postgres", leader_ttl_seconds=1),
+        )
+        provider = Mock()
+        provider.start.return_value = StartResult(
+            member="vm", provider="ssh", state="running", started_by_us=True
+        )
+        provider.health.return_value = HealthReport(
+            member="vm", provider="ssh", healthy=True, state="running"
+        )
+        provider.refresh_access.return_value = Mock()
+        provider.execute_job.return_value = JobOutcome(JobStatus.COMPLETED)
+
+        orig_set_state = self.a.set_worker_state
+
+        def handoff_before_stop(member, state, **kwargs):
+            if getattr(state, "value", state) == "stopping":
+                self.release()
+                new_leader = self.b.acquire_leader(leader_id="ctrl-b", ttl_seconds=60)
+                self.b.upsert_lease(
+                    dict(
+                        lease_id="fresh1234567",
+                        member="vm",
+                        provider="ssh",
+                        target="build",
+                        repo="alex/widget",
+                        pid=os.getpid(),
+                        expires_at=time.time() + 600,
+                    ),
+                    require_fence_token=new_leader.fence_token,
+                )
+            return orig_set_state(member, state, **kwargs)
+
+        self.a.set_worker_state = handoff_before_stop
+        coord = FleetCoordinator(
+            fleet,
+            self.a,
+            providers={"ssh": provider},
+            queue_fn=lambda p: [19],
+            authorize_fn=Mock(),
+            dispatch_fn=lambda pool, on_registered, **kw: (on_registered(7), "jit")[1],
+            list_runners_fn=lambda repo: [],
+            sleep=lambda s: None,
+        )
+        coord.drain([load_pool(self.root / "pools.json", "alex/widget")], max_jobs=1)
+        provider.stop.assert_not_called()
+        self.assertIn("fresh1234567", self.b.load()["leases"])
+
+    def test_delayed_startup_response_preserves_new_controller_ownership(self):
+        from runr.fleet.models import RateLimitError, StartResult
+
+        path = self.root / "fleet.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(
+                            name="vm",
+                            provider="ssh",
+                            target="build",
+                            pools=["alex/widget"],
+                        )
+                    ],
+                )
+            )
+        )
+        fleet = load_fleet(path)
+        member = fleet.member_by_name("vm")
+
+        for mode in ("already_running", "rate_limited"):
+            with self.subTest(mode=mode):
+                self.release()
+                la = self.a.acquire_leader(leader_id=f"ctrl-a-{mode}", ttl_seconds=60)
+                new_token = []
+
+                def delayed_start(
+                    m, *, before_start, la=la, mode=mode, new_token=new_token
+                ):
+                    before_start()
+                    self.a.release_leader(
+                        leader_id=la.leader_id, fence_token=la.fence_token
+                    )
+                    lb = self.b.acquire_leader(
+                        leader_id=f"ctrl-b-{mode}", ttl_seconds=60
+                    )
+                    new_token.append(lb.fence_token)
+                    self.b.record_vm_started(
+                        "vm",
+                        "ssh",
+                        "run-b",
+                        target="build",
+                        fence_token=lb.fence_token,
+                        require_fence_token=lb.fence_token,
+                    )
+                    if mode == "rate_limited":
+                        raise RateLimitError("slow rejection")
+                    return StartResult(
+                        member="vm",
+                        provider="ssh",
+                        state="running",
+                        started_by_us=False,
+                    )
+
+                provider = Mock()
+                provider.start.side_effect = delayed_start
+                coord = FleetCoordinator(fleet, self.a, providers={"ssh": provider})
+                try:
+                    coord.wake(
+                        member,
+                        "run-a",
+                        fence_token=la.fence_token,
+                        require_fence_token=la.fence_token,
+                    )
+                except (RateLimitError, StaleLeaderError):
+                    pass
+                started = self.b.load()["members"]["vm"].get("started_by_fleet")
+                self.assertIsNotNone(started)
+                self.assertEqual(started["run_id"], "run-b")
+                self.assertEqual(started["fence_token"], new_token[0])
+
+    def test_setup_preview_does_not_initialize_postgres_tables(self):
+        database = "setup_preview_empty"
+        subprocess.run(
+            [self.binary / "createdb", "-h", self.root, "-p", "5432", database],
+            check=True,
+        )
+        dsn = f"host={self.root} dbname={database} port=5432"
+        path = self.root / "fleet-pg-preview.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    storage=dict(backend="postgres", dsn_env="RUNR_TEST_PG_DSN"),
+                    members=[
+                        dict(
+                            name="vm",
+                            provider="ssh",
+                            target="build",
+                            pools=["alex/widget"],
+                        )
+                    ],
+                )
+            )
+        )
+        with patch.dict(os.environ, RUNR_TEST_PG_DSN=dsn):
+            coord = FleetCoordinator(load_fleet(path))
+            report = coord.setup(apply=False)
+        self.assertEqual(report["mode"], "preview")
+        out = subprocess.check_output(
+            [
+                self.binary / "psql",
+                "-h",
+                self.root,
+                "-p",
+                "5432",
+                "-d",
+                database,
+                "-tAc",
+                "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'fleet_%'",
+            ],
+            text=True,
+        ).strip()
+        self.assertEqual(out, "0")

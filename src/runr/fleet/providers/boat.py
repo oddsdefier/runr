@@ -598,6 +598,23 @@ class BoatProvider(DockerProvider):
             expires_at=self._extract_expires_at(res_info, ttl_fallback=ttl),
         )
 
+    def cached_access(self, member: MemberSpec) -> AccessHandle | None:
+        """Return existing Boat SSH access files without uploading keys or writing disk."""
+        sid = member.target
+        _, _, ssh_dir = self._ssh_paths(member)
+        known_hosts = ssh_dir / f"{sid}.known_hosts"
+        conf_path = ssh_dir / f"{sid}.conf"
+        for candidate in (ssh_dir.parent, ssh_dir, known_hosts, conf_path):
+            if candidate.is_symlink():
+                return None
+        if not (conf_path.is_file() and known_hosts.is_file()):
+            return None
+        return AccessHandle(
+            ssh_target=sid,
+            ssh_config_file=conf_path,
+            metadata={"sandbox_id": sid, "known_hosts": str(known_hosts)},
+        )
+
     def refresh_access(self, member: MemberSpec) -> AccessHandle:
         sid = member.target
         token = self._resolve_token()

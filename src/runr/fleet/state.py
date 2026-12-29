@@ -157,6 +157,18 @@ def _sanitize_value(value: Any) -> Any:
     return redact(str(value), max_len=500)
 
 
+def _heartbeat_payload(
+    run_id: str, *, pid: int | None = None, now: float | None = None
+) -> dict[str, Any]:
+    ts = time.time() if now is None else float(now)
+    return {
+        "run_id": run_id,
+        "pid": os.getpid() if pid is None else pid,
+        "epoch": round(ts, 3),
+        "ts": _utc_now(),
+    }
+
+
 @contextmanager
 def sqlite_backup(destination: Path):
     """Publish a private SQLite snapshot only after the entire copy succeeds."""
@@ -193,9 +205,87 @@ class FleetState(ABC):
     def current_fence_token(self) -> int: ...
 
     @abstractmethod
+    def _balance_snapshots(self, provider: str, day: str) -> list[float]: ...
+
+    @abstractmethod
+    def _write_event(self, record: dict[str, Any], payload: str) -> None: ...
+
+    @abstractmethod
+    def _fetch_event_rows(
+        self, cutoff: float, *, event: str | None = None
+    ) -> list[tuple[str]]: ...
+
+    def reconcile_cost(
+        self, provider: str, *, day: str | None = None
+    ) -> dict[str, Any]:
+        bucket = _utc_day() if day is None else day
+        estimated = self.daily_spend(provider=provider, day=bucket)
+        balances = self._balance_snapshots(provider, bucket)
+        if len(balances) < 2:
+            return {
+                "provider": provider,
+                "day": bucket,
+                "samples": len(balances),
+                "estimated_usd": round(estimated, 6),
+                "provider_delta_usd": None,
+                "drift_usd": None,
+            }
+        # Sum positive drops so wallet top-ups do not mask actual provider spend.
+        delta = sum(
+            max(0.0, balances[i] - balances[i + 1]) for i in range(len(balances) - 1)
+        )
+        return {
+            "provider": provider,
+            "day": bucket,
+            "samples": len(balances),
+            "first_balance_usd": round(balances[0], 6),
+            "last_balance_usd": round(balances[-1], 6),
+            "estimated_usd": round(estimated, 6),
+            "provider_delta_usd": round(delta, 6),
+            "drift_usd": round(delta - estimated, 6),
+        }
+
+    def emit_event(
+        self,
+        event: str,
+        *,
+        level: str = "info",
+        run_id: str = "",
+        entry_point: str | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        ep = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
+        epoch = round(time.time(), 3)
+        ts = _utc_now()
+        rid = run_id or secrets.token_hex(6)
+        record: dict[str, Any] = {
+            "ts": ts,
+            "epoch": epoch,
+            "level": level,
+            "event": event,
+            "run_id": rid,
+            "entry_point": ep,
+        }
+        for key, value in fields.items():
+            if value is not None:
+                record[key] = _sanitize_value(value)
+        payload = json.dumps(record, sort_keys=True)
+        self._write_event(record, payload)
+        return record
+
     def read_events(
         self, *, since_hours: float = 24.0, event: str | None = None
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, Any]]:
+        cutoff = time.time() - (since_hours * 3600.0)
+        out: list[dict[str, Any]] = []
+        for (raw,) in self._fetch_event_rows(cutoff, event=event):
+            try:
+                rec = json.loads(raw)
+                if isinstance(rec, dict):
+                    out.append(rec)
+            except json.JSONDecodeError:
+                continue
+        return out
 
     def set_worker_state(
         self,
@@ -208,6 +298,7 @@ class FleetState(ABC):
         deadline: float | None = None,
         result: str = "",
         now: float | None = None,
+        require_fence_token: int | None = None,
     ) -> None:
         ts = time.time() if now is None else float(now)
         state_val = state.value if isinstance(state, WorkerState) else str(state)
@@ -226,7 +317,7 @@ class FleetState(ABC):
                 "updated_at": round(ts, 3),
             }
 
-        self.update(_mut)
+        self.update(_mut, require_fence_token=require_fence_token)
 
     def is_paused(self) -> tuple[bool, str]:
         state = self.load()
@@ -267,13 +358,29 @@ class FleetState(ABC):
 
         self.update(_mut, require_fence_token=require_fence_token)
 
-    def clear_vm_started(self, member: str) -> None:
-        def _mut(state: dict[str, Any]) -> None:
+    def clear_vm_started(
+        self,
+        member: str,
+        *,
+        run_id: str | None = None,
+        fence_token: int | None = None,
+        require_fence_token: int | None = None,
+    ) -> bool:
+        def _mut(state: dict[str, Any]) -> bool:
             entry = state["members"].get(member)
-            if entry:
-                entry.pop("started_by_fleet", None)
+            if not entry:
+                return False
+            started = entry.get("started_by_fleet")
+            if not isinstance(started, dict):
+                return False
+            if run_id is not None and started.get("run_id") != run_id:
+                return False
+            if fence_token is not None and started.get("fence_token") != fence_token:
+                return False
+            entry.pop("started_by_fleet", None)
+            return True
 
-        self.update(_mut)
+        return bool(self.update(_mut, require_fence_token=require_fence_token))
 
     def upsert_lease(
         self,
@@ -399,6 +506,7 @@ class FleetState(ABC):
             }
         )
         conclusions: dict[str, int] = defaultdict(int)
+        counted_conclusions: set[tuple[str, Any, Any]] = set()
         totals: dict[str, Any] = {
             "completed": 0,
             "failed": 0,
@@ -427,6 +535,9 @@ class FleetState(ABC):
                 conclusion = rec.get("job_conclusion")
                 if isinstance(conclusion, str) and conclusion:
                     conclusions[conclusion] += 1
+                    rid = rec.get("runner_id")
+                    if rid is not None:
+                        counted_conclusions.add((prov, rec.get("member"), rid))
                 if isinstance(rec.get("duration_s"), (int, float)):
                     val = float(rec["duration_s"])
                     all_job.append(val)
@@ -455,6 +566,14 @@ class FleetState(ABC):
                 totals["budget_blocks"] += 1
             elif ev == "lease_reconciled":
                 totals["reconciled_leases"] += 1
+                conclusion = rec.get("job_conclusion")
+                if isinstance(conclusion, str) and conclusion:
+                    rid = rec.get("runner_id")
+                    key = (prov, rec.get("member"), rid) if rid is not None else None
+                    if key is None or key not in counted_conclusions:
+                        conclusions[conclusion] += 1
+                        if key is not None:
+                            counted_conclusions.add(key)
             elif ev == "emergency_stop":
                 totals["emergency_stops"] += 1
             elif ev == "vm_stop_failed":
@@ -754,9 +873,7 @@ class FleetStore(FleetState):
         ).fetchone()
         leader_token = int(row[1]) if row is not None else 0
         current = max(meta_token, leader_token)
-        if require_fence_token < current or (
-            row is not None and int(row[1]) != require_fence_token
-        ):
+        if row is None or require_fence_token != current or leader_token != current:
             raise StaleLeaderError(
                 f"Stale controller fence token {require_fence_token} (active: {current})"
             )
@@ -948,13 +1065,7 @@ class FleetStore(FleetState):
         pid: int | None = None,
         now: float | None = None,
     ) -> None:
-        ts = time.time() if now is None else float(now)
-        payload = {
-            "run_id": run_id,
-            "pid": os.getpid() if pid is None else pid,
-            "epoch": round(ts, 3),
-            "ts": _utc_now(),
-        }
+        payload = _heartbeat_payload(run_id, pid=pid, now=now)
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1023,41 +1134,14 @@ class FleetStore(FleetState):
                 conn.execute("ROLLBACK")
                 raise
 
-    def reconcile_cost(
-        self, provider: str, *, day: str | None = None
-    ) -> dict[str, Any]:
-        bucket = _utc_day() if day is None else day
-        estimated = self.daily_spend(provider=provider, day=bucket)
+    def _balance_snapshots(self, provider: str, day: str) -> list[float]:
         with self._lock, self.flock("state-io", blocking=True), self._connect() as conn:
             rows = conn.execute(
                 "SELECT balance_usd FROM balance_snapshots "
                 "WHERE provider = ? AND day = ? ORDER BY epoch ASC, id ASC",
-                (provider, bucket),
+                (provider, day),
             ).fetchall()
-        balances = [float(r[0]) for r in rows]
-        if len(balances) < 2:
-            return {
-                "provider": provider,
-                "day": bucket,
-                "samples": len(balances),
-                "estimated_usd": round(estimated, 6),
-                "provider_delta_usd": None,
-                "drift_usd": None,
-            }
-        # Sum positive drops so wallet top-ups do not mask actual provider spend.
-        delta = sum(
-            max(0.0, balances[i] - balances[i + 1]) for i in range(len(balances) - 1)
-        )
-        return {
-            "provider": provider,
-            "day": bucket,
-            "samples": len(balances),
-            "first_balance_usd": round(balances[0], 6),
-            "last_balance_usd": round(balances[-1], 6),
-            "estimated_usd": round(estimated, 6),
-            "provider_delta_usd": round(delta, 6),
-            "drift_usd": round(delta - estimated, 6),
-        }
+        return [float(r[0]) for r in rows]
 
     def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else now
@@ -1096,31 +1180,8 @@ class FleetStore(FleetState):
             if src.exists() and not src.is_symlink():
                 os.replace(src, dst)
 
-    def emit_event(
-        self,
-        event: str,
-        *,
-        level: str = "info",
-        run_id: str = "",
-        entry_point: str | None = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        ep = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
-        epoch = round(time.time(), 3)
-        ts = _utc_now()
-        rid = run_id or secrets.token_hex(6)
-        record: dict[str, Any] = {
-            "ts": ts,
-            "epoch": epoch,
-            "level": level,
-            "event": event,
-            "run_id": rid,
-            "entry_point": ep,
-        }
-        for key, value in fields.items():
-            if value is not None:
-                record[key] = _sanitize_value(value)
-        payload = json.dumps(record, sort_keys=True)
+    def _write_event(self, record: dict[str, Any], payload: str) -> None:
+        epoch = record["epoch"]
         with self._lock, self.flock("events-io", blocking=True):
             self._ensure_dir()
             with self._connect() as conn:
@@ -1131,11 +1192,11 @@ class FleetStore(FleetState):
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             epoch,
-                            ts,
-                            level,
-                            event,
-                            rid,
-                            ep,
+                            record["ts"],
+                            record["level"],
+                            record["event"],
+                            record["run_id"],
+                            record["entry_point"],
                             record.get("provider"),
                             record.get("member"),
                             payload,
@@ -1155,29 +1216,17 @@ class FleetStore(FleetState):
             )
             with os.fdopen(fd, "a", encoding="utf-8") as stream:
                 stream.write(payload + "\n")
-        return record
 
-    def read_events(
-        self, *, since_hours: float = 24.0, event: str | None = None
-    ) -> list[dict[str, Any]]:
-        cutoff = time.time() - (since_hours * 3600.0)
+    def _fetch_event_rows(
+        self, cutoff: float, *, event: str | None = None
+    ) -> list[tuple[str]]:
         with self._lock, self._connect() as conn:
             if event is not None:
-                rows = conn.execute(
+                return conn.execute(
                     "SELECT data_json FROM events WHERE event = ? AND epoch >= ? ORDER BY epoch ASC, id ASC",
                     (event, cutoff),
                 ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT data_json FROM events WHERE epoch >= ? ORDER BY epoch ASC, id ASC",
-                    (cutoff,),
-                ).fetchall()
-        out: list[dict[str, Any]] = []
-        for (raw,) in rows:
-            try:
-                rec = json.loads(raw)
-                if isinstance(rec, dict):
-                    out.append(rec)
-            except json.JSONDecodeError:
-                continue
-        return out
+            return conn.execute(
+                "SELECT data_json FROM events WHERE epoch >= ? ORDER BY epoch ASC, id ASC",
+                (cutoff,),
+            ).fetchall()

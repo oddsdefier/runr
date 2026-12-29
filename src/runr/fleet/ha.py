@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import socket
 import threading
 import time
@@ -27,9 +26,8 @@ from runr.fleet.state import (
     FleetState,
     FleetStore,
     _empty_state,
-    _sanitize_value,
+    _heartbeat_payload,
     _utc_day,
-    _utc_now,
     sqlite_backup,
 )
 
@@ -460,13 +458,7 @@ class PostgresFleetStore(FleetState):
     def record_heartbeat(
         self, run_id: str, *, pid: int | None = None, now: float | None = None
     ) -> None:
-        ts = time.time() if now is None else float(now)
-        payload = {
-            "run_id": run_id,
-            "pid": os.getpid() if pid is None else pid,
-            "epoch": round(ts, 3),
-            "ts": _utc_now(),
-        }
+        payload = _heartbeat_payload(run_id, pid=pid, now=now)
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             self._set_meta(cur, "controller_heartbeat", payload)
 
@@ -520,41 +512,15 @@ class PostgresFleetStore(FleetState):
                 (provider, bucket, ts, float(balance_usd)),
             )
 
-    def reconcile_cost(
-        self, provider: str, *, day: str | None = None
-    ) -> dict[str, Any]:
-        bucket = _utc_day() if day is None else day
-        estimated = self.daily_spend(provider=provider, day=bucket)
+    def _balance_snapshots(self, provider: str, day: str) -> list[float]:
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT balance_usd FROM fleet_balance_snapshots "
                 "WHERE provider = %s AND day = %s ORDER BY epoch ASC, id ASC",
-                (provider, bucket),
+                (provider, day),
             )
             rows = cur.fetchall()
-        balances = [float(r[0]) for r in rows]
-        if len(balances) < 2:
-            return {
-                "provider": provider,
-                "day": bucket,
-                "samples": len(balances),
-                "estimated_usd": round(estimated, 6),
-                "provider_delta_usd": None,
-                "drift_usd": None,
-            }
-        delta = sum(
-            max(0.0, balances[i] - balances[i + 1]) for i in range(len(balances) - 1)
-        )
-        return {
-            "provider": provider,
-            "day": bucket,
-            "samples": len(balances),
-            "first_balance_usd": round(balances[0], 6),
-            "last_balance_usd": round(balances[-1], 6),
-            "estimated_usd": round(estimated, 6),
-            "provider_delta_usd": round(delta, 6),
-            "drift_usd": round(delta - estimated, 6),
-        }
+        return [float(r[0]) for r in rows]
 
     def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else now
@@ -580,42 +546,19 @@ class PostgresFleetStore(FleetState):
                     orphans.append((member, dict(info)))
         return orphans
 
-    def emit_event(
-        self,
-        event: str,
-        *,
-        level: str = "info",
-        run_id: str = "",
-        entry_point: str | None = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        ep = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
-        epoch = round(time.time(), 3)
-        ts = _utc_now()
-        rid = run_id or secrets.token_hex(6)
-        record: dict[str, Any] = {
-            "ts": ts,
-            "epoch": epoch,
-            "level": level,
-            "event": event,
-            "run_id": rid,
-            "entry_point": ep,
-        }
-        for key, value in fields.items():
-            if value is not None:
-                record[key] = _sanitize_value(value)
-        payload = json.dumps(record, sort_keys=True)
+    def _write_event(self, record: dict[str, Any], payload: str) -> None:
+        epoch = record["epoch"]
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO fleet_events(epoch, ts, level, event, run_id, entry_point, provider, member, data_json) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     epoch,
-                    ts,
-                    level,
-                    event,
-                    rid,
-                    ep,
+                    record["ts"],
+                    record["level"],
+                    record["event"],
+                    record["run_id"],
+                    record["entry_point"],
                     record.get("provider"),
                     record.get("member"),
                     payload,
@@ -625,12 +568,10 @@ class PostgresFleetStore(FleetState):
                 "DELETE FROM fleet_events WHERE epoch < %s",
                 (epoch - EVENT_RETENTION_DAYS * 86400.0,),
             )
-        return record
 
-    def read_events(
-        self, *, since_hours: float = 24.0, event: str | None = None
-    ) -> list[dict[str, Any]]:
-        cutoff = time.time() - (since_hours * 3600.0)
+    def _fetch_event_rows(
+        self, cutoff: float, *, event: str | None = None
+    ) -> list[tuple[str]]:
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             if event is not None:
                 cur.execute(
@@ -644,16 +585,7 @@ class PostgresFleetStore(FleetState):
                     "ORDER BY epoch ASC, id ASC",
                     (cutoff,),
                 )
-            rows = cur.fetchall()
-        out = []
-        for (raw,) in rows:
-            try:
-                rec = json.loads(raw)
-                if isinstance(rec, dict):
-                    out.append(rec)
-            except json.JSONDecodeError:
-                continue
-        return out
+            return list(cur.fetchall())
 
 
 def open_store(

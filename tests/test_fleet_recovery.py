@@ -309,3 +309,265 @@ class Recovery(unittest.TestCase):
                 else:
                     getattr(coord, operation)(pools=[pool], apply=True)
                 self.assertEqual(seen, ["test-auth"])
+
+    def test_old_controller_does_not_stop_worker_after_leadership_changes(self):
+        from runr.config import load_pool
+        from runr.fleet.models import JobOutcome, JobStatus, StartResult
+
+        self.path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[dict(self.member, idle_stop_policy="always")],
+                )
+            )
+        )
+        pool = load_pool(self.root / "pools.json", "alex/widget")
+        now = [1000.0]
+        provider = Mock()
+        provider.start.return_value = StartResult(
+            member="vm", provider="ssh", state="running", started_by_us=True
+        )
+        provider.health.return_value = HealthReport(
+            member="vm", provider="ssh", healthy=True, state="running"
+        )
+        provider.refresh_access.return_value = self.access
+
+        def run_job(*args, **kwargs):
+            now[0] += 120.0
+            new_leader = self.store.acquire_leader(
+                "fleet-drain", leader_id="new-ctrl", ttl_seconds=60.0, now=now[0]
+            )
+            self.store.record_vm_started(
+                "vm",
+                "ssh",
+                "new-run",
+                target="build",
+                fence_token=new_leader.fence_token,
+                require_fence_token=new_leader.fence_token,
+            )
+            return JobOutcome(JobStatus.COMPLETED)
+
+        provider.execute_job.side_effect = run_job
+        coord = FleetCoordinator(
+            load_fleet(self.path),
+            self.store,
+            providers={"ssh": provider},
+            queue_fn=lambda p: [19],
+            authorize_fn=Mock(),
+            dispatch_fn=lambda pool, on_registered, **kw: (on_registered(7), "jit")[1],
+            list_runners_fn=lambda repo: [],
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+        )
+        report = coord.drain([pool], max_jobs=1)
+        provider.stop.assert_not_called()
+        self.assertEqual(report["stopped_members"], [])
+        self.assertEqual(
+            self.store.load()["members"]["vm"]["started_by_fleet"]["run_id"], "new-run"
+        )
+
+    def test_failed_docker_inspection_reports_inventory_error(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                provider = Mock()
+                provider.health.side_effect = [
+                    HealthReport(
+                        member="vm", provider="ssh", healthy=True, state="running"
+                    ),
+                    HealthReport(
+                        member="vm",
+                        provider="ssh",
+                        healthy=False,
+                        state="running",
+                        error="docker daemon unavailable",
+                    ),
+                ]
+                provider.refresh_access.return_value = self.access
+                coord = FleetCoordinator(
+                    load_fleet(self.path),
+                    self.store,
+                    providers={"ssh": provider},
+                )
+                report = coord.reconcile(apply=apply, check_inventory=True)
+                self.assertTrue(report["errors"], report)
+                if apply:
+                    self.assertIn("docker daemon unavailable", report["errors"][0])
+
+    def test_reconciled_crash_records_github_conclusion_in_metrics(self):
+        self.store.upsert_lease(
+            dict(
+                lease_id="deadbeef1234",
+                member="vm",
+                provider="ssh",
+                target="build",
+                repo="alex/widget",
+                job_id=19,
+                runner_id=42,
+                runner_name="runr-widget-deadbeef1234",
+                container_name=self.name,
+                container_started=False,
+                pid=99999999,
+                expires_at=time.time() - 10,
+            )
+        )
+        provider = Mock()
+        coord = FleetCoordinator(
+            load_fleet(self.path),
+            self.store,
+            providers={"ssh": provider},
+            list_runners_fn=lambda repo: [],
+            get_job_fn=lambda repo, job_id: {
+                "id": job_id,
+                "runner_id": 42,
+                "status": "completed",
+                "conclusion": "failure",
+            },
+        )
+        report = coord.reconcile(apply=True)
+        self.assertFalse(report["errors"], report)
+        self.assertEqual(
+            self.store.summarize_metrics()["totals"]["conclusions"], {"failure": 1}
+        )
+
+        # A runner already counted on job_finished must not be double-counted on reconcile.
+        self.store.emit_event(
+            "job_finished",
+            provider="ssh",
+            member="vm",
+            runner_id=99,
+            status="failed",
+            job_conclusion="timed_out",
+        )
+        self.store.emit_event(
+            "lease_reconciled",
+            provider="ssh",
+            member="vm",
+            runner_id=99,
+            job_conclusion="timed_out",
+        )
+        self.assertEqual(
+            self.store.summarize_metrics()["totals"]["conclusions"],
+            {"failure": 1, "timed_out": 1},
+        )
+
+    def test_inventory_preview_does_not_upload_ssh_keys_or_rewrite_boat_access_files(
+        self,
+    ):
+        from unittest.mock import patch
+
+        from runr.fleet.providers.boat import BoatProvider
+
+        boat_cfg = self.root / "boat-fleet.json"
+        boat_cfg.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(
+                            name="paid",
+                            provider="boat",
+                            sandbox_id="bx_preview1",
+                            pools=["alex/widget"],
+                        )
+                    ],
+                )
+            )
+        )
+        http_post = Mock(side_effect=AssertionError("preview must not upload SSH key"))
+        ssh_dir = self.root / "state" / "ssh"
+
+        def boat_cmd(args, **options):
+            if args[0] == "boat" and "info" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps({"state": "running", "health": "ok"}),
+                    stderr="",
+                )
+            raise AssertionError(
+                f"Unexpected command during preview without files: {args}"
+            )
+
+        with patch.dict(
+            os.environ,
+            RUNR_FLEET_STATE_DIR=str(self.root / "state"),
+            BOAT_API_KEY="boat_test_token_1234",
+        ):
+            provider = BoatProvider(command=boat_cmd, http_post=http_post)
+            coord = FleetCoordinator(
+                load_fleet(boat_cfg), self.store, providers={"boat": provider}
+            )
+            report = coord.reconcile(apply=False, check_inventory=True)
+            http_post.assert_not_called()
+            self.assertFalse((ssh_dir / "bx_preview1.conf").exists())
+            self.assertFalse((ssh_dir / "bx_preview1.known_hosts").exists())
+            self.assertTrue(report["errors"])
+
+            # Existing Boat SSH access files must not be overwritten either.
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            conf = ssh_dir / "bx_preview1.conf"
+            kh = ssh_dir / "bx_preview1.known_hosts"
+            conf.write_text("# sentinel conf\n")
+            kh.write_text("# sentinel known_hosts\n")
+
+            def boat_cmd_with_cached(args, **options):
+                if args[0] == "boat" and "info" in args:
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=json.dumps({"state": "running", "health": "ok"}),
+                        stderr="",
+                    )
+                if args[0] == "ssh" and "docker ps" in args[-1]:
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=f"{self.name}|paid|widget|alex/widget\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "os": "Linux",
+                            "arch": "x86_64",
+                            "docker": True,
+                            "ci_guard": True,
+                            "cpu": 4,
+                            "ram_gib": 8,
+                            "disk_gib": 40,
+                        }
+                    ),
+                    stderr="",
+                )
+
+            provider2 = BoatProvider(command=boat_cmd_with_cached, http_post=http_post)
+            coord2 = FleetCoordinator(
+                load_fleet(boat_cfg), self.store, providers={"boat": provider2}
+            )
+            report2 = coord2.reconcile(apply=False, check_inventory=True)
+            http_post.assert_not_called()
+            self.assertEqual(conf.read_text(), "# sentinel conf\n")
+            self.assertEqual(kh.read_text(), "# sentinel known_hosts\n")
+            self.assertFalse(report2["errors"], report2)
+            self.assertEqual(
+                report2["stray_containers"],
+                [{"member": "paid", "container_name": self.name}],
+            )
+
+    def test_setup_preview_writes_no_events_and_does_not_create_database(self):
+        from unittest.mock import patch
+
+        fresh_state = self.root / "never-created-state"
+        with patch.dict(os.environ, RUNR_FLEET_STATE_DIR=str(fresh_state)):
+            coord = FleetCoordinator(load_fleet(self.path))
+            report = coord.setup(apply=False)
+        self.assertEqual(report["mode"], "preview")
+        self.assertFalse(fresh_state.exists())
+
+        coord_with_store = FleetCoordinator(load_fleet(self.path), self.store)
+        report2 = coord_with_store.setup(apply=False)
+        self.assertEqual(report2["mode"], "preview")
+        self.assertEqual(self.store.read_events(), [])

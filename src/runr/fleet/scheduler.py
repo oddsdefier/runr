@@ -26,6 +26,7 @@ from runr.fleet.models import (
     MemberSpec,
     PermanentError,
     RateLimitError,
+    StaleLeaderError,
     redact,
 )
 from runr.fleet.protocols import ManagedWorker, QueueSource
@@ -54,13 +55,14 @@ class FleetCoordinator:
         entry_point: str | None = None,
     ) -> None:
         self.fleet = fleet
-        self.store = store if store is not None else open_store(fleet)
+        self._store = store
         self.providers = providers if providers is not None else build_providers(fleet)
         self._queue = queue_fn
         self._list_runners = list_runners_fn
         self._delete_runner = delete_runner_fn
         self._dispatch = dispatch_fn
         self._authorize = authorize_fn
+        self._get_job = get_job_fn
         self._sleep = sleep
         self._clock = clock
         self._entry_point = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
@@ -69,17 +71,38 @@ class FleetCoordinator:
             if fleet.github_app is not None
             else None
         )
-        self.reconciler = FleetReconciler(
-            self.fleet,
-            self.store,
-            self._provider,
-            list_runners_fn=self._authenticated_runners,
-            delete_runner_fn=self._delete_runner,
-            get_job_fn=get_job_fn,
-            sleep=self._sleep,
-            clock=self._clock,
-            entry_point=self._entry_point,
-        )
+        self._reconciler: FleetReconciler | None = None
+
+    @property
+    def store(self) -> Any:
+        if self._store is None:
+            self._store = open_store(self.fleet)
+        return self._store
+
+    @store.setter
+    def store(self, value: Any) -> None:
+        self._store = value
+        self._reconciler = None
+
+    @property
+    def reconciler(self) -> FleetReconciler:
+        if self._reconciler is None:
+            self._reconciler = FleetReconciler(
+                self.fleet,
+                self.store,
+                self._provider,
+                list_runners_fn=self._authenticated_runners,
+                delete_runner_fn=self._delete_runner,
+                get_job_fn=self._get_job,
+                sleep=self._sleep,
+                clock=self._clock,
+                entry_point=self._entry_point,
+            )
+        return self._reconciler
+
+    @reconciler.setter
+    def reconciler(self, value: FleetReconciler) -> None:
+        self._reconciler = value
 
     def refresh_github_auth(self) -> None:
         if self._github_auth is not None:
@@ -138,17 +161,21 @@ class FleetCoordinator:
         require_fence_token: int | None = None,
     ) -> Any:
         recorded = False
+        recorded_token: int | None = None
 
         def before_start() -> None:
-            nonlocal recorded
+            nonlocal recorded, recorded_token
             if self.store.is_paused()[0]:
                 raise PermanentError("Fleet paused")
+            recorded_token = (
+                self.store.current_fence_token() if fence_token is None else fence_token
+            )
             self.store.record_vm_started(
                 member.name,
                 member.provider,
                 run_id,
                 target=member.target,
-                fence_token=fence_token,
+                fence_token=recorded_token,
                 require_fence_token=require_fence_token,
             )
             recorded = True
@@ -158,10 +185,23 @@ class FleetCoordinator:
             result = self._provider(member).start(member, before_start=before_start)
         except (AuthError, CapacityError, RateLimitError):
             if recorded:
-                self.store.clear_vm_started(member.name)
+                try:
+                    self.store.clear_vm_started(
+                        member.name,
+                        run_id=run_id,
+                        fence_token=recorded_token,
+                        require_fence_token=require_fence_token,
+                    )
+                except StaleLeaderError:
+                    pass
             raise
         if recorded and not result.started_by_us:
-            self.store.clear_vm_started(member.name)
+            self.store.clear_vm_started(
+                member.name,
+                run_id=run_id,
+                fence_token=recorded_token,
+                require_fence_token=require_fence_token,
+            )
         return result
 
     def setup(
@@ -216,30 +256,32 @@ class FleetCoordinator:
                 finally:
                     if owned:
                         prov.stop(member)
-                        self.store.clear_vm_started(member.name)
+                        self.store.clear_vm_started(member.name, run_id=run_id)
                 results.append(asdict(res))
-                self.store.emit_event(
-                    "member_provisioned",
-                    run_id=run_id,
-                    entry_point=self._entry_point,
-                    provider=member.provider,
-                    member=member.name,
-                    mode=res.mode,
-                )
+                if apply:
+                    self.store.emit_event(
+                        "member_provisioned",
+                        run_id=run_id,
+                        entry_point=self._entry_point,
+                        provider=member.provider,
+                        member=member.name,
+                        mode=res.mode,
+                    )
             except Exception as err:
                 msg = redact(str(err), max_len=250)
                 errors.append(
                     {"member": member.name, "provider": member.provider, "error": msg}
                 )
-                self.store.emit_event(
-                    "member_provision_failed",
-                    level="error",
-                    run_id=run_id,
-                    entry_point=self._entry_point,
-                    provider=member.provider,
-                    member=member.name,
-                    error=msg,
-                )
+                if apply:
+                    self.store.emit_event(
+                        "member_provision_failed",
+                        level="error",
+                        run_id=run_id,
+                        entry_point=self._entry_point,
+                        provider=member.provider,
+                        member=member.name,
+                        error=msg,
+                    )
         return {
             "mode": "applied" if apply else "preview",
             "results": results,
@@ -457,6 +499,21 @@ class FleetCoordinator:
         apply: bool = False,
     ) -> dict[str, Any]:
         members = self._select_members(member_names, orchestrated_only=True)
+        if not apply:
+            return {
+                "mode": "preview",
+                "pause": pause,
+                "force": force,
+                "members": [
+                    {
+                        "name": m.name,
+                        "provider": m.provider,
+                        "policy": m.idle_stop_policy.value,
+                    }
+                    for m in members
+                ],
+                "pools": [p["repo"] for p in pools],
+            }
         return self.reconciler.emergency_stop(
             members,
             pools=pools,
