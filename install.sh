@@ -137,7 +137,7 @@ PY
     for name in \
         runr \
         colab/colab-runner \
-        src/runr/{__init__,cli,colab,config,github,invite,lock,ssh,trust,worker}.py \
+        src/runr/{__init__,cli,colab,config,github,invite,lock,safety,ssh,trust,worker}.py \
         "${fleet_files[@]}" \
         src/runr/assets/{guard.nft,prepare-host.sh} \
         src/runr/assets/images/{general,browser}.Dockerfile \

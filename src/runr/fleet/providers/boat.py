@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
-import ssl
-import stat
 import subprocess
-import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from runr import ssh
+from runr import safety, ssh
 from runr.fleet.models import (
     AccessHandle,
     AuthError,
@@ -33,7 +27,7 @@ from runr.fleet.models import (
     StartResult,
     StopResult,
     TransientError,
-    redact,
+    fleet_error_from_https,
 )
 from runr.fleet.provider import DockerProvider
 from runr.fleet.state import fleet_state_dir
@@ -65,11 +59,6 @@ TRANSITION_STATES = frozenset(
 )
 
 
-class _RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise PermanentError("Refusing redirect from Boat API")
-
-
 def _http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -77,70 +66,22 @@ def _http_post_json(
     *,
     timeout: int = 20,
 ) -> dict[str, Any]:
-    if urllib.parse.urlparse(url).scheme != "https":
-        raise PermanentError("Boat API URL must use HTTPS")
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "runr-fleet",
-        },
-    )
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    opener = urllib.request.build_opener(
-        _RejectRedirects, urllib.request.HTTPSHandler(context=ctx)
-    )
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_API_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as err:
-        detail = ""
-        try:
-            detail = redact(
-                err.read(4096).decode("utf-8", errors="replace"), max_len=200
-            )
-        except OSError:
-            detail = ""
-        if err.code in (401, 403):
-            raise AuthError(
-                f"Boat API rejected credentials (HTTP {err.code}): {detail}"
-            ) from None
-        if err.code == 429:
-            retry_after = 30.0
-            header = err.headers.get("Retry-After") if err.headers else None
-            if header and header.isdigit():
-                retry_after = float(header)
-            raise RateLimitError(
-                f"Boat API rate-limited (HTTP 429): {detail}",
-                retry_after=retry_after,
-            ) from None
-        if err.code >= 500:
-            raise TransientError(
-                f"Boat API server error (HTTP {err.code}): {detail}"
-            ) from None
-        raise PermanentError(
-            f"Boat API request failed (HTTP {err.code}): {detail}"
-        ) from None
-    except urllib.error.URLError as err:
-        raise TransientError(f"Boat API connection failed: {err.reason}") from None
-    except TimeoutError:
-        raise TransientError("Boat API request timed out") from None
-
-    if len(raw) > MAX_API_RESPONSE_BYTES:
-        raise PermanentError("Boat API response exceeded safety limit")
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except json.JSONDecodeError as err:
-        raise PermanentError(f"Boat API returned invalid JSON: {err}") from None
-    if not isinstance(parsed, dict):
-        raise PermanentError("Boat API response must be a JSON object")
-    return parsed
+        return safety.https_post_json(
+            url,
+            payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "runr-fleet",
+            },
+            max_bytes=MAX_API_RESPONSE_BYTES,
+            timeout=timeout,
+            service="Boat API",
+        )
+    except safety.HttpsPostError as err:
+        raise fleet_error_from_https(err) from None
 
 
 def _parse_ssh_endpoint(
@@ -178,36 +119,13 @@ def _parse_ssh_endpoint(
     return host, port
 
 
-def _parse_iso_timestamp(value: Any) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        cleaned = value.replace("Z", "+00:00")
-        return dt.datetime.fromisoformat(cleaned).timestamp()
-    except ValueError:
-        return None
-
-
 def _atomic_write_private(path: Path, content: str) -> None:
-    parent = path.parent
-    for candidate in (parent.parent, parent):
-        if candidate.is_symlink():
-            raise PermanentError(f"Refusing symlinked SSH directory: {candidate}")
-    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    parent.chmod(0o700)
-    if path.is_symlink():
-        raise PermanentError(f"Refusing symlinked SSH file: {path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=".boat.", dir=parent)
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+        safety.atomic_write(
+            path, content, mode=0o600, dir_mode=0o700, prefix=".boat.", label="SSH file"
+        )
+    except ValueError as err:
+        raise PermanentError(str(err)) from None
 
 
 def _classify_boat_cli_error(stdout: str, stderr: str, returncode: int) -> Exception:
@@ -401,24 +319,17 @@ class BoatProvider(DockerProvider):
                 f"Boat API credential not found in {', '.join(env_keys)} or {cfg_path}"
             )
         try:
-            fd = os.open(cfg_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_size > MAX_BOAT_CONFIG_BYTES
-                ):
-                    raise AuthError(f"Invalid Boat config file: {cfg_path}")
-                raw = stream.read(MAX_BOAT_CONFIG_BYTES + 1)
-                if len(raw) > MAX_BOAT_CONFIG_BYTES:
-                    raise AuthError(
-                        f"Boat config file exceeds safety limit: {cfg_path}"
-                    )
-        except OSError as err:
+            text = safety.read_regular_file(
+                cfg_path,
+                max_bytes=MAX_BOAT_CONFIG_BYTES,
+                nofollow=True,
+                label="Boat config file",
+            )
+        except (OSError, ValueError) as err:
             raise AuthError(f"Cannot read Boat config {cfg_path}: {err}") from None
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = json.loads(text)
+        except json.JSONDecodeError:
             raise AuthError(f"Corrupt Boat config JSON: {cfg_path}") from None
         token = str(data.get("token") or "").strip()
         if not token:
@@ -466,10 +377,10 @@ class BoatProvider(DockerProvider):
     ) -> float | None:
         if isinstance(info, dict):
             for key in ("expiresAt", "ttlExpiresAt", "expires_at"):
-                ts = _parse_iso_timestamp(info.get(key))
+                ts = safety.parse_iso_epoch(info.get(key))
                 if ts is not None:
                     return ts
-            started_ts = _parse_iso_timestamp(info.get("startedAt"))
+            started_ts = safety.parse_iso_epoch(info.get("startedAt"))
             raw_ttl = info.get("ttlSeconds", info.get("ttl"))
             if (
                 started_ts is not None
@@ -684,7 +595,7 @@ class BoatProvider(DockerProvider):
 
         warn_days = int(member.settings.get("snapshot_warn_days", 10))
         if state == "stopped":
-            stopped_ts = _parse_iso_timestamp(info.get("stoppedAt"))
+            stopped_ts = safety.parse_iso_epoch(info.get("stoppedAt"))
             if stopped_ts is not None:
                 age_days = (self._clock() - stopped_ts) / 86400.0
                 if age_days >= warn_days:

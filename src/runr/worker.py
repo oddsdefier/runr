@@ -102,6 +102,8 @@ DIGESTS = {
     ),
 }
 ARCH_MAP = {"x64": "x86_64", "arm64": "aarch64"}
+CONTAINER_NAME_RE = re.compile(r"^runr-[0-9a-f]{12,32}$")
+MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
 
 
 def _free_gib(path):
@@ -804,14 +806,13 @@ def join(ticket, caps, mode, run=subprocess.run):
             raise ValueError("Docker unavailable")
         cname = data.get("container_name")
         if cname is not None and (
-            not isinstance(cname, str)
-            or not re.fullmatch(r"runr-[0-9a-f]{12,32}", cname)
+            not isinstance(cname, str) or not CONTAINER_NAME_RE.fullmatch(cname)
         ):
             raise ValueError("Invalid container name")
         member_name = data.get("member_name")
         if member_name is not None and (
             not isinstance(member_name, str)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,39}", member_name)
+            or not MEMBER_NAME_RE.fullmatch(member_name)
         ):
             raise ValueError("Invalid member name")
         timeout_seconds = data.get("timeout_seconds")

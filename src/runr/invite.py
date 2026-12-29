@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import ipaddress
 import json
 import os
 import secrets
@@ -13,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from runr import config, github, lock, worker
+from runr import config, github, lock, safety, worker
 
 MAX_FAILED_ATTEMPTS = 20
 
@@ -42,9 +41,7 @@ def offer(
     """Issue one invitation on a private interface and close the listener after acceptance."""
     if pool.get("image") == "custom":
         raise ValueError("Custom Dockerfiles are supported in SSH mode only")
-    if address != "127.0.0.1" and ipaddress.ip_address(
-        address
-    ) not in ipaddress.ip_network("100.64.0.0/10"):
+    if address != "127.0.0.1" and not safety.is_tailnet_ip(address):
         raise ValueError("Expected a Tailscale address")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

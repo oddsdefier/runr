@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import shlex
 import subprocess
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from runr import safety
 from runr.fleet.models import PermanentError
 from runr.fleet.webhook import parse_bind_address
 
@@ -135,28 +134,19 @@ def install_systemd_units(
             "unit_dir": str(target_dir),
             "units": dict(units),
         }
-    for ancestor in (target_dir.parent, target_dir):
-        if ancestor.is_symlink():
-            raise PermanentError(
-                f"Refusing symlinked systemd unit directory: {ancestor}"
-            )
-    target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     written: list[str] = []
     for name, content in units.items():
-        dest = target_dir / name
-        if dest.is_symlink():
-            raise PermanentError(f"Refusing symlinked systemd unit file: {dest}")
-        fd, tmp_name = tempfile.mkstemp(prefix=".runr-unit.", dir=target_dir)
         try:
-            os.fchmod(fd, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, dest)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
+            dest = safety.atomic_write(
+                target_dir / name,
+                content,
+                mode=0o644,
+                dir_mode=0o755,
+                prefix=".runr-unit.",
+                label="systemd unit",
+            )
+        except ValueError as err:
+            raise PermanentError(str(err)) from None
         written.append(str(dest))
     command(["systemctl", "--user", "daemon-reload"], check=True, timeout=30)
     if enable:

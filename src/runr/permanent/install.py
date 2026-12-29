@@ -6,14 +6,13 @@ import re
 import secrets
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from runr import config, github, trust, worker
+from runr import config, github, safety, trust, worker
 from runr.permanent import PERMANENT_ASSETS, access
 from runr.permanent.render import render
 
@@ -161,7 +160,7 @@ def check_ip(address, fail=sys.exit):
         ip = ipaddress.IPv4Address(address)
     except ValueError:
         fail("invalid IPv4 address")
-    if ip not in ipaddress.ip_network("100.64.0.0/10"):
+    if not safety.is_tailnet_ip(ip):
         fail("Expected a Tailscale IPv4 address")
 
 
@@ -258,34 +257,28 @@ def bundle(a):
 
 
 def read_auth_key(path):
-    with os.fdopen(
-        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    ) as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-            or info.st_size > 4096
-        ):
-            sys.exit("use an owner-only regular auth key file")
-        key = stream.read().strip()
+    try:
+        key = safety.read_regular_file(
+            path,
+            max_bytes=4096,
+            nofollow=True,
+            owner_only=True,
+            label="Tailscale auth key file",
+        ).strip()
+    except ValueError:
+        sys.exit("use an owner-only regular auth key file")
     if not re.fullmatch(r"tskey-auth-[A-Za-z0-9_-]+", key):
         sys.exit("invalid Tailscale auth key file")
     return key
 
 
 def _read_regular(path, max_bytes=4096):
-    with os.fdopen(
-        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
-    ) as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            sys.exit(f"Refusing unexpected file: {path}")
-        raw = stream.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        sys.exit(f"Refusing oversized file: {path}")
-    return raw.decode("utf-8")
+    try:
+        return safety.read_regular_file(
+            path, max_bytes=max_bytes, nofollow=True, label="file"
+        )
+    except ValueError:
+        sys.exit(f"Refusing unexpected file: {path}")
 
 
 def _verified_controller_dir(a):

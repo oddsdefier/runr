@@ -41,8 +41,22 @@ def _trusted_run(run, repo_lower, actors):
     )
 
 
-def queued_jobs_by_pool(pools, read=pages):
-    """Fetch runs and jobs once for a shared repository and match every pool."""
+def _fetch_repo_runs(
+    repo, read, *, statuses=("queued", "in_progress"), run_filter=None
+):
+    base = f"repos/{repo}/actions/runs"
+    runs = []
+    for status in statuses:
+        for page in read(f"{base}?status={status}"):
+            for run in page.get("workflow_runs", []):
+                if run_filter is None or run_filter(run):
+                    runs.append(run)
+    # Check oldest runs first so newly queued jobs never shadow an older queued job.
+    runs.sort(key=lambda r: int(r["id"]))
+    return runs
+
+
+def _scan_queued_pools(pools, read=pages, *, limit=None):
     if not pools:
         return {}
     repo = pools[0]["repo"]
@@ -59,13 +73,9 @@ def queued_jobs_by_pool(pools, read=pages):
     ]
     all_actors = set().union(*(actors for _, actors, _ in pool_specs))
     base = f"repos/{repo}/actions/runs"
-    runs = []
-    for status in ("queued", "in_progress"):
-        for page in read(f"{base}?status={status}"):
-            for run in page["workflow_runs"]:
-                if _trusted_run(run, repo_lower, all_actors):
-                    runs.append(run)
-    runs.sort(key=lambda r: int(r["id"]))
+    runs = _fetch_repo_runs(
+        repo, read, run_filter=lambda run: _trusted_run(run, repo_lower, all_actors)
+    )
     found = {label: [] for label, _, _ in pool_specs}
     seen = {label: set() for label, _, _ in pool_specs}
     for run in runs:
@@ -90,41 +100,22 @@ def queued_jobs_by_pool(pools, read=pages):
                 if job_id not in seen[label]:
                     seen[label].add(job_id)
                     found[label].append(job_id)
+                    if (
+                        limit is not None
+                        and len(pool_specs) == 1
+                        and len(found[label]) >= limit
+                    ):
+                        return found
     return found
+
+
+def queued_jobs_by_pool(pools, read=pages):
+    """Fetch runs and jobs once for a shared repository and match every pool."""
+    return _scan_queued_pools(pools, read=read)
 
 
 def queued_jobs(pool, read=pages, *, limit=None):
-    repo = pool["repo"]
-    repo_lower = repo.lower()
-    actors = _pool_actors(pool)
-    base = f"repos/{repo}/actions/runs"
-    required = {v.lower() for v in config.labels(pool)}
-    runs = []
-    for status in ("queued", "in_progress"):
-        for page in read(f"{base}?status={status}"):
-            for run in page["workflow_runs"]:
-                if _trusted_run(run, repo_lower, actors):
-                    runs.append(run)
-    # Check oldest runs first so newly queued jobs never shadow an older queued job.
-    runs.sort(key=lambda r: int(r["id"]))
-    found = []
-    seen = set()
-    for run in runs:
-        matched = []
-        for jobs in read(f"{base}/{int(run['id'])}/jobs?filter=latest"):
-            for job in jobs["jobs"]:
-                if (
-                    job["status"] == "queued"
-                    and {v.lower() for v in job["labels"]} == required
-                ):
-                    matched.append(int(job["id"]))
-        for job_id in sorted(matched):
-            if job_id not in seen:
-                seen.add(job_id)
-                found.append(job_id)
-                if limit is not None and len(found) >= limit:
-                    return found
-    return found
+    return _scan_queued_pools([pool], read=read, limit=limit)[pool["label"]]
 
 
 def pending(pool, read=pages):
@@ -134,12 +125,7 @@ def pending(pool, read=pages):
 
 def list_repo_jobs(repo, read=pages, *, statuses=("queued", "in_progress")):
     base = f"repos/{repo}/actions/runs"
-    runs = []
-    for status in statuses:
-        for page in read(f"{base}?status={status}"):
-            for run in page.get("workflow_runs", []):
-                runs.append(run)
-    runs.sort(key=lambda r: int(r["id"]))
+    runs = _fetch_repo_runs(repo, read, statuses=statuses)
     results = []
     seen = set()
     for run in runs:
