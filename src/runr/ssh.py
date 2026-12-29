@@ -14,7 +14,7 @@ from pathlib import Path
 from runr import ASSETS, PACKAGE_ROOT, config, github, lock, worker
 
 REMOTE_WORKER = """
-import hashlib, json, pathlib, runpy, sys, tempfile, pwd, os
+import hashlib, json, pathlib, runpy, subprocess, sys, tempfile, pwd, os
 os.umask(0o077)
 data = json.load(sys.stdin)
 identity = pathlib.Path("/etc/machine-id").read_bytes()
@@ -34,10 +34,14 @@ with tempfile.TemporaryDirectory() as tmp:
             raise ValueError("Invalid worker payload path")
         (root/name).write_text(source)
     worker = runpy.run_path(str(root/'worker.py'))
+    work_dir = data.get('work_dir')
+    caps = worker['probe'](work_dir=work_dir) if work_dir is not None else worker['probe']()
     if 'ticket' in data:
-        worker['join'](json.dumps(data['ticket']), worker['probe'](), 'docker')
+        try:
+            worker['join'](json.dumps(data['ticket']), caps, 'docker')
+        except subprocess.TimeoutExpired:
+            sys.exit(124)
     else:
-        caps = worker['probe']()
         if not caps['docker']:
             raise RuntimeError("Docker unavailable")
         profiles = [worker['validate'](pool, caps) for pool in data['pools']]
@@ -62,7 +66,19 @@ def _recipe_source(pool, profile):
     return (ASSETS / "images" / f"{profile}.Dockerfile").read_text()
 
 
-def send_worker(ssh, pools, command, jit=None):
+def send_worker(
+    ssh,
+    pools,
+    command,
+    jit=None,
+    *,
+    container_name=None,
+    timeout=None,
+    work_dir=None,
+    member_name=None,
+):
+    if work_dir is not None:
+        work_dir = worker.validate_work_dir(work_dir)
     files = {"worker.py": (PACKAGE_ROOT / "worker.py").read_text()}
     for pool in pools:
         profile = worker.validate_pool(pool)
@@ -71,15 +87,37 @@ def send_worker(ssh, pools, command, jit=None):
             files[recipe] = _recipe_source(pool, profile)
     wire_pools = [_sanitize_pool(pool) for pool in pools]
     data = {"files": files, "pools": wire_pools, "controller": controller_id()}
+    if work_dir is not None:
+        data["work_dir"] = work_dir
     if jit is not None:
-        data["ticket"] = {"pool": wire_pools[0], "jit": jit}
+        ticket = {"pool": wire_pools[0], "jit": jit}
+        if container_name is not None:
+            ticket["container_name"] = container_name
+            if timeout is not None:
+                ticket["timeout_seconds"] = int(timeout)
+        if work_dir is not None:
+            ticket["work_dir"] = work_dir
+        if member_name is not None:
+            ticket["member_name"] = member_name
+        data["ticket"] = ticket
+    effective_timeout = (
+        int(timeout) + 90
+        if timeout is not None and jit is not None and container_name is not None
+        else (
+            timeout
+            if timeout is not None
+            else (3600 if jit is not None else (1800 if pools else 45))
+        )
+    )
     return command(
         [*ssh, "python3 -IB -c " + shlex.quote(REMOTE_WORKER)],
         input=json.dumps(data),
         text=True,
         check=True,
-        stdout=subprocess.PIPE if jit is None else None,
-        timeout=3600 if jit is not None else (1800 if pools else 45),
+        stdout=sys.stderr
+        if container_name
+        else (subprocess.PIPE if jit is None else None),
+        timeout=effective_timeout,
     )
 
 
@@ -128,31 +166,36 @@ def validate_target(target):
         raise ValueError("Refusing protected host or restricted ciworker account")
 
 
-def ssh_command(target):
-    return [
-        "ssh",
-        "-T",
-        "-a",
-        "-x",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ConnectTimeout=12",
-        "-o",
-        "ServerAliveInterval=30",
-        "-o",
-        "ServerAliveCountMax=3",
-        "--",
-        target,
-    ]
+def ssh_command(target, *, config_file=None):
+    cmd = ["ssh"]
+    if config_file is not None:
+        cmd.extend(["-F", str(config_file)])
+    cmd.extend(
+        [
+            "-T",
+            "-a",
+            "-x",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ConnectTimeout=12",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            target,
+        ]
+    )
+    return cmd
 
 
 def pool_projects(pools):
@@ -193,8 +236,8 @@ def prepare_host(ssh, command):
         raise ValueError("Unexpected host preparation response")
 
 
-def check_host(ssh, pools, command):
-    probe = send_worker(ssh, pools, command)
+def check_host(ssh, pools, command, *, work_dir=None):
+    probe = send_worker(ssh, pools, command, work_dir=work_dir)
     caps = json.loads(probe.stdout)
     if caps.get("arch") not in ("x86_64", "aarch64") or caps.get("docker") is not True:
         raise ValueError("Host needs Linux x86_64/arm64 and Docker access")

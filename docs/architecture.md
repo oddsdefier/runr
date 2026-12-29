@@ -18,6 +18,7 @@ src/runr/
   lock.py        Per-pool and per-host advisory file locks
   worker.py      Standalone stdlib-only worker (no runr.* imports)
   assets/        guard.nft, prepare-host.sh, general and browser Dockerfiles
+  fleet/         Multi-provider fleet orchestration, HA state, recovery, and CLI
   permanent/     Always-on VPS install, upgrade, retire, supervisor, and worker assets
 ```
 

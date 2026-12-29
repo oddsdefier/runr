@@ -1,7 +1,9 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from runr import config, github, invite, trust, worker
 
@@ -312,7 +314,326 @@ class Portable(unittest.TestCase):
         worker.join(handoff, caps, "docker", lambda args, **opts: calls.append(args))
         cmd = calls[-1]
         self.assertIn("--init", cmd)
+        self.assertIn("--cap-drop=ALL", cmd)
+        self.assertIn("--security-opt=no-new-privileges", cmd)
+        self.assertIn("--pids-limit=768", cmd)
+        self.assertIn(f"--cpus={self.pool['cpu']}", cmd)
+        self.assertIn(f"--memory={self.pool['ram_gib']}g", cmd)
         self.assertIn(f"--memory-swap={self.pool['ram_gib']}g", cmd)
+
+    def test_validate_work_dir_accepts_safe_paths_and_rejects_unsafe(self):
+        self.assertEqual(worker.validate_work_dir("/mnt/ci-work/"), "/mnt/ci-work")
+        self.assertEqual(
+            worker.validate_work_dir("/var/tmp/runr-work"), "/var/tmp/runr-work"
+        )
+        for bad in (
+            "",
+            "relative/path",
+            "/",
+            "/tmp",
+            "/mnt",
+            "/mnt/../etc/work",
+            "/mnt/./work",
+            "/mnt/ci:work",
+            "/mnt/ci work",
+            "/etc/runr-work",
+            "/proc/runr-work",
+            "/root/runr-work",
+            "/var/run/work",
+            "/mnt/work\x00bad",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                worker.validate_work_dir(bad)
+
+    def test_docker_join_mounts_per_job_work_dir_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            sibling = base / "keep-sibling"
+            sibling.mkdir()
+            (sibling / "marker.txt").write_text("keep")
+
+            observed = []
+
+            def fake_run(args, **opts):
+                if args[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout="false", stderr=""
+                    )
+                if args[:3] == ["docker", "run", "--rm"]:
+                    observed.append(list(args))
+                    vols = [args[i + 1] for i, tok in enumerate(args) if tok == "-v"]
+                    self.assertEqual(len(vols), 3)
+                    targets = {
+                        v.split(":", 1)[1]: Path(v.split(":", 1)[0]) for v in vols
+                    }
+                    self.assertEqual(
+                        set(targets),
+                        {"/home/runner/_work", "/home/runner/.cache", "/tmp"},
+                    )
+                    job_dir = targets["/home/runner/_work"].parent
+                    self.assertEqual(job_dir.parent, base)
+                    for sub in targets.values():
+                        self.assertTrue(sub.is_dir())
+                        self.assertEqual(sub.stat().st_mode & 0o007, 0)
+                        (sub / "artifact.bin").write_text("job-data")
+                    self.assertEqual(job_dir.stat().st_mode & 0o077, 0)
+                    if opts.get("input", "").startswith("FAIL"):
+                        raise subprocess.CalledProcessError(1, args)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "work_dir": str(base),
+                }
+            )
+            worker.join(handoff, caps, "docker", fake_run)
+            self.assertEqual(len(observed), 1)
+            cmd = observed[0]
+            self.assertIn("XDG_CACHE_HOME=/home/runner/.cache", cmd)
+            self.assertIn("TMPDIR=/tmp", cmd)
+            self.assertIn("npm_config_cache=/home/runner/.cache/npm", cmd)
+            self.assertEqual(list(base.iterdir()), [sibling])
+            self.assertEqual((sibling / "marker.txt").read_text(), "keep")
+
+            # Cleanup also runs when the container exits non-zero.
+            fail_handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAIL_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "work_dir": str(base),
+                }
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                worker.join(fail_handoff, caps, "docker", fake_run)
+            self.assertEqual(list(base.iterdir()), [sibling])
+
+    def test_docker_join_work_dir_cleanup_falls_back_to_container_on_permission_error(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            calls = []
+            real_rmtree = worker.shutil.rmtree
+            attempts = {"n": 0}
+
+            def flaky_rmtree(path, *args, **kwargs):
+                if Path(path).parent == base and attempts["n"] == 0:
+                    attempts["n"] += 1
+                    raise PermissionError("owned by container runner uid")
+                return real_rmtree(path, *args, **kwargs)
+
+            def fake_run(args, **opts):
+                calls.append(list(args))
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "work_dir": str(base),
+                }
+            )
+            with patch.object(worker.shutil, "rmtree", side_effect=flaky_rmtree):
+                worker.join(handoff, caps, "docker", fake_run)
+            cleanup_cmds = [c for c in calls if "--network=none" in c]
+            self.assertEqual(len(cleanup_cmds), 1)
+            self.assertIn("--cap-drop=ALL", cleanup_cmds[0])
+            self.assertIn("--security-opt=no-new-privileges", cleanup_cmds[0])
+            self.assertIn("--user=runner", cleanup_cmds[0])
+            self.assertEqual(list(base.iterdir()), [])
+
+    def test_docker_join_rejects_symlink_work_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(real_dir)
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {"pool": self.pool, "jit": "FAKE_JIT", "work_dir": str(link)}
+            )
+            with self.assertRaises(ValueError):
+                worker.join(handoff, caps, "docker", Mock())
+
+    def test_probe_uses_work_dir_for_disk_capacity(self):
+        seen_paths = []
+
+        def fake_free(path):
+            seen_paths.append(str(path))
+            return 12
+
+        with patch.object(worker, "_free_gib", side_effect=fake_free):
+            caps = worker.probe(work_dir="/mnt/ci-work")
+        self.assertEqual(caps["disk_gib"], 12)
+        self.assertEqual(seen_paths, ["/mnt/ci-work"])
+
+    def test_docker_join_labels_container_with_pool_repo_and_member(self):
+        calls = []
+        handoff = json.dumps(
+            {
+                "pool": self.pool,
+                "jit": "FAKE_JIT",
+                "container_name": "runr-abcdef012345",
+                "member_name": "worker-a",
+            }
+        )
+        caps = {
+            "cpu": 3,
+            "ram_gib": 8,
+            "disk_gib": 10,
+            "gpu": False,
+            "arch": "x86_64",
+            "docker": True,
+        }
+        worker.join(handoff, caps, "docker", lambda args, **opts: calls.append(args))
+        cmd = calls[-1]
+        self.assertIn("runr.managed=1", cmd)
+        self.assertIn(f"runr.pool={self.pool['label']}", cmd)
+        self.assertIn(f"runr.repo={self.pool['repo']}", cmd)
+        self.assertIn("runr.member=worker-a", cmd)
+
+    def test_docker_join_timeout_kills_container_and_cleans_work_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            calls = []
+
+            def fake_run(args, **opts):
+                calls.append(list(args))
+                if args[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout="false", stderr=""
+                    )
+                if args[:3] == ["docker", "run", "--rm"]:
+                    raise subprocess.TimeoutExpired(args, opts["timeout"])
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "timeout_seconds": 30,
+                    "work_dir": str(base),
+                }
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(
+                any(
+                    c[:3] == ["docker", "rm", "-f"] and "runr-abcdef012345" in c
+                    for c in calls
+                )
+            )
+            self.assertEqual(list(base.iterdir()), [])
+
+    def test_docker_join_preserves_work_when_inspection_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def fake_run(args, **opts):
+                if args[:2] == ["docker", "run"]:
+                    raise subprocess.CalledProcessError(141, args)
+                if args[:2] == ["docker", "inspect"]:
+                    raise subprocess.TimeoutExpired(args, 15)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = dict(
+                cpu=3, ram_gib=8, disk_gib=10, gpu=False, arch="x86_64", docker=True
+            )
+            handoff = json.dumps(
+                dict(
+                    pool=self.pool,
+                    jit="FAKE_JIT",
+                    container_name="runr-abcdef012345",
+                    work_dir=tmp,
+                )
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(any(Path(tmp).iterdir()))
+
+    def test_docker_join_waits_for_live_container_before_cleaning_work_dir_on_cli_drop(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            state = {"running": True, "waited": False, "dir_alive_during_wait": False}
+
+            def fake_run(args, **opts):
+                if args[:3] == ["docker", "run", "--rm"]:
+                    # Simulate SSH drop killing the docker CLI while container keeps running.
+                    raise subprocess.CalledProcessError(141, args)
+                if args[:2] == ["docker", "inspect"]:
+                    out = "true\n" if state["running"] else "false\n"
+                    return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+                if args[:2] == ["docker", "wait"]:
+                    state["waited"] = True
+                    state["dir_alive_during_wait"] = any(base.iterdir())
+                    state["running"] = False
+                    return subprocess.CompletedProcess(args, 0, stdout="0\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "timeout_seconds": 120,
+                    "work_dir": str(base),
+                }
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(state["waited"])
+            self.assertTrue(state["dir_alive_during_wait"])
+            self.assertEqual(list(base.iterdir()), [])
 
     def test_arm64_pool_uses_arm64_label_and_accepts_aarch64(self):
         pool = dict(self.pool, arch="arm64")

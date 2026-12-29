@@ -165,3 +165,23 @@ esac
         self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
         self.assertIn("runr-app-abc", cleanup.stdout)
         self.assertIn("Preview only", cleanup.stdout)
+
+    def test_fleet_cli_preview_init_and_setup_without_creating_state_db(self):
+        help_res = self.cli("fleet", "--help")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("runr fleet setup", help_res.stdout)
+
+        init_res = self.cli("fleet", "init", "--repo", "alex/widget")
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        self.assertIn("Preview only", init_res.stderr)
+        fleet_cfg = self.home / ".config/runr/fleet.json"
+        self.assertFalse(fleet_cfg.exists())
+
+        fleet_cfg.parent.mkdir(parents=True, exist_ok=True)
+        fleet_cfg.write_text(
+            '{"version":1,"members":[{"name":"vm","provider":"ssh","target":"build","pools":["alex/widget"]}]}'
+        )
+        setup_res = self.cli("fleet", "setup")
+        self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
+        self.assertIn("Offline preview", setup_res.stdout)
+        self.assertFalse((self.home / ".local/state/runr/fleet/fleet.db").exists())

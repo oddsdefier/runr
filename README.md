@@ -10,6 +10,8 @@ Each runner takes one job, then throws away its container or VM so state does no
 | Private worker invite | [Invite guide](docs/invite.md) | Docker or native | No | Required | ~10-20s warm |
 | Google Colab | [Colab guide](colab/README.md) | Native VM | No | Not used | ~1-2 min |
 
+For Boat, SSH and GitHub-hosted jobs, see the [fleet guide](docs/fleet.md). Fleet commands currently require this checkout.
+
 Use private repositories whose workflows and dependencies you trust.
 Read [SECURITY.md](SECURITY.md) before connecting a machine.
 For maintenance and internals, see [architecture](docs/architecture.md), [developer guide](docs/developer-guide.md), [upgrading](docs/upgrading.md), and [troubleshooting](docs/troubleshooting.md).
