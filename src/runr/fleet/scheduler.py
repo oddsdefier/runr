@@ -1,4 +1,4 @@
-"""Multi-provider fleet coordinator: setup, status, drain orchestration, and recovery delegation."""
+"""Multi-provider fleet coordinator: GitHub port, setup, status, drain, and recovery."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from runr.fleet.models import (
     AuthError,
     CapacityError,
     FleetConfig,
+    GitHubAppConfig,
     MemberMode,
     MemberSpec,
     PermanentError,
@@ -29,11 +30,98 @@ from runr.fleet.models import (
     StaleLeaderError,
     redact,
 )
-from runr.fleet.protocols import ManagedWorker, QueueSource
-from runr.fleet.provider import Provider
-from runr.fleet.providers import build_providers
+from runr.fleet.provider import ManagedHost
+from runr.fleet.providers import GitHubHostedProvider, ProviderAdapter, build_providers
 from runr.fleet.reconciler import FleetReconciler, preview_emergency_stop
 from runr.fleet.state import FleetStore, open_store
+
+
+class GitHubPort:
+    """Cohesive GitHub adapter owning auth refresh, repo-batched queues, and runner lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        app_config: GitHubAppConfig | None = None,
+        queue_fn: Callable[[dict[str, Any]], list[int]] = github.queued_jobs,
+        list_runners_fn: Callable[[str], list[dict[str, Any]]] = github.list_runners,
+        delete_runner_fn: Callable[[str, int], bool] = github.delete_runner,
+        dispatch_fn: Callable[..., str] = github.dispatch,
+        authorize_fn: Callable[..., None] = github.authorize,
+        get_job_fn: Callable[[str, int], dict[str, Any] | None] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._app_auth = (
+            GitHubAppAuth(app_config, clock=clock) if app_config is not None else None
+        )
+        self._queue_fn = queue_fn
+        self._list_runners_fn = list_runners_fn
+        self._delete_runner_fn = delete_runner_fn
+        self._dispatch_fn = dispatch_fn
+        self._authorize_fn = authorize_fn
+        self._get_job_fn = get_job_fn
+        self.rechecks_pending = dispatch_fn is github.dispatch
+
+    def refresh_auth(self) -> None:
+        if self._app_auth is not None:
+            self._app_auth.apply_env()
+
+    def queued_jobs(self, pool: dict[str, Any]) -> list[int]:
+        return self._queue_fn(pool)
+
+    def queued_jobs_by_repo(
+        self, group: list[dict[str, Any]]
+    ) -> list[tuple[dict[str, Any], list[int] | None, Exception | None]]:
+        if self._queue_fn is github.queued_jobs and len(group) > 1:
+            try:
+                snap = github.queued_jobs_by_pool(group)
+                return [(pool, snap.get(pool["label"], []), None) for pool in group]
+            except Exception as err:
+                return [(pool, None, err) for pool in group]
+        results = []
+        for pool in group:
+            try:
+                results.append((pool, self._queue_fn(pool), None))
+            except Exception as err:
+                results.append((pool, None, err))
+        return results
+
+    def list_runners(
+        self, repo: str, *, refresh_auth: bool = False
+    ) -> list[dict[str, Any]]:
+        if refresh_auth:
+            self.refresh_auth()
+        return self._list_runners_fn(repo)
+
+    def delete_runner(self, repo: str, runner_id: int) -> bool:
+        return bool(self._delete_runner_fn(repo, runner_id))
+
+    def dispatch(self, pool: dict[str, Any], **kwargs: Any) -> str:
+        return self._dispatch_fn(pool, **kwargs)
+
+    def authorize_pool(self, pool: dict[str, Any]) -> None:
+        if pool.get("trusted_writers"):
+            self._authorize_fn(pool["repo"], trusted_writers=pool["trusted_writers"])
+        else:
+            self._authorize_fn(pool["repo"])
+
+    def runner_job(
+        self, repo: str, job_id: int | None, runner_id: int | None
+    ) -> dict[str, Any] | None:
+        # A queued job signals demand. GitHub may assign it to another runner.
+        if self._get_job_fn is None or job_id is None or runner_id is None:
+            return None
+        try:
+            job = self._get_job_fn(repo, int(job_id))
+        except Exception:
+            return None
+        if (
+            isinstance(job, dict)
+            and job.get("runner_id") == runner_id
+            and job.get("id", job_id) == job_id
+        ):
+            return job
+        return None
 
 
 class FleetCoordinator:
@@ -43,8 +131,9 @@ class FleetCoordinator:
         self,
         fleet: FleetConfig,
         store: FleetStore | None = None,
-        providers: dict[str, Provider] | None = None,
+        providers: dict[str, ProviderAdapter] | None = None,
         *,
+        gh: GitHubPort | None = None,
         queue_fn: Callable[[dict[str, Any]], list[int]] = github.queued_jobs,
         list_runners_fn: Callable[[str], list[dict[str, Any]]] = github.list_runners,
         delete_runner_fn: Callable[[str, int], bool] = github.delete_runner,
@@ -58,19 +147,22 @@ class FleetCoordinator:
         self.fleet = fleet
         self._store = store
         self.providers = providers if providers is not None else build_providers(fleet)
-        self._queue = queue_fn
-        self._list_runners = list_runners_fn
-        self._delete_runner = delete_runner_fn
-        self._dispatch = dispatch_fn
-        self._authorize = authorize_fn
-        self._get_job = get_job_fn
         self._sleep = sleep
         self._clock = clock
         self._entry_point = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
-        self._github_auth = (
-            GitHubAppAuth(fleet.github_app, clock=self._clock)
-            if fleet.github_app is not None
-            else None
+        self.gh = (
+            gh
+            if gh is not None
+            else GitHubPort(
+                app_config=fleet.github_app,
+                queue_fn=queue_fn,
+                list_runners_fn=list_runners_fn,
+                delete_runner_fn=delete_runner_fn,
+                dispatch_fn=dispatch_fn,
+                authorize_fn=authorize_fn,
+                get_job_fn=get_job_fn,
+                clock=self._clock,
+            )
         )
         self._reconciler: FleetReconciler | None = None
 
@@ -87,9 +179,7 @@ class FleetCoordinator:
                 self.fleet,
                 self.store,
                 self._provider,
-                list_runners_fn=self._authenticated_runners,
-                delete_runner_fn=self._delete_runner,
-                get_job_fn=self._get_job,
+                self.gh,
                 sleep=self._sleep,
                 clock=self._clock,
                 entry_point=self._entry_point,
@@ -97,27 +187,15 @@ class FleetCoordinator:
         return self._reconciler
 
     def refresh_github_auth(self) -> None:
-        if self._github_auth is not None:
-            self._github_auth.apply_env()
+        self.gh.refresh_auth()
 
-    def _authenticated_runners(self, repo: str) -> list[dict[str, Any]]:
-        # Refresh on demand so a GitHub outage cannot prevent emergency shutdown.
-        self.refresh_github_auth()
-        return self._list_runners(repo)
-
-    def _provider(self, member: MemberSpec) -> ManagedWorker:
+    def _provider(self, member: MemberSpec) -> ManagedHost:
         prov = self.providers.get(member.provider)
         if prov is None:
             raise PermanentError(
                 f"No provider adapter registered for {member.provider!r}"
             )
-        return cast(ManagedWorker, prov)
-
-    def _authorize_pool(self, pool: dict[str, Any]) -> None:
-        if pool.get("trusted_writers"):
-            self._authorize(pool["repo"], trusted_writers=pool["trusted_writers"])
-        else:
-            self._authorize(pool["repo"])
+        return cast(ManagedHost, prov)
 
     def _select_members(
         self, names: list[str] | None = None, *, orchestrated_only: bool = False
@@ -303,33 +381,23 @@ class FleetCoordinator:
 
         pool_views: list[dict[str, Any]] = []
         runners_by_repo: dict[str, list[dict[str, Any]]] = {}
-        batched_queues: dict[str, list[int]] = {}
-        batched_errors: dict[str, Exception] = {}
-        if self._queue is github.queued_jobs:
-            by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for pool in pools:
-                by_repo[pool["repo"].lower()].append(pool)
-            for group in by_repo.values():
-                if len(group) > 1:
-                    try:
-                        snap = github.queued_jobs_by_pool(group)
-                        for p in group:
-                            batched_queues[pool_key(p)] = snap.get(p["label"], [])
-                    except Exception as err:
-                        for p in group:
-                            batched_errors[pool_key(p)] = err
+        by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for pool in pools:
+            by_repo[pool["repo"].lower()].append(pool)
+        queue_results: dict[str, tuple[list[int] | None, Exception | None]] = {}
+        for group in by_repo.values():
+            for pool, jobs, err in self.gh.queued_jobs_by_repo(group):
+                queue_results[pool_key(pool)] = (jobs, err)
+
         for pool in pools:
             try:
-                key = pool_key(pool)
-                if key in batched_errors:
-                    raise batched_errors[key]
-                queued = (
-                    batched_queues[key] if key in batched_queues else self._queue(pool)
-                )
+                queued, q_err = queue_results[pool_key(pool)]
+                if q_err is not None:
+                    raise q_err
                 labels = {label.lower() for label in pool_config.labels(pool)}
                 repo_key = pool["repo"].lower()
                 if repo_key not in runners_by_repo:
-                    runners_by_repo[repo_key] = self._list_runners(pool["repo"])
+                    runners_by_repo[repo_key] = self.gh.list_runners(pool["repo"])
                 runners = [
                     runner
                     for runner in runners_by_repo[repo_key]
@@ -340,8 +408,8 @@ class FleetCoordinator:
                         "label": pool["label"],
                         "repo": pool["repo"],
                         "runs_on": pool_config.runs_on(pool),
-                        "queued_count": len(queued),
-                        "queued_jobs": queued[:20],
+                        "queued_count": len(queued or ()),
+                        "queued_jobs": (queued or [])[:20],
                         "runners_online": sum(
                             1 for r in runners if r["status"] == "online"
                         ),
@@ -423,7 +491,7 @@ class FleetCoordinator:
                 orchestrated_views.append(view)
             else:
                 try:
-                    source = cast(QueueSource, self.providers[member.provider])
+                    source = cast(GitHubHostedProvider, self.providers[member.provider])
                     report = source.inspect_native(member, list(member.repos))
                     native_views.append(
                         {
@@ -547,14 +615,22 @@ class FleetCoordinator:
                     f"Fleet is paused ({reason}). Run 'runr fleet unpause --apply' to resume."
                 )
             session = _Drain(
-                self,
+                self.fleet,
+                store,
+                self.providers,
+                self.gh,
                 members,
                 stop_event or threading.Event(),
                 max_jobs,
                 max_minutes,
                 max_usd,
                 keep_warm,
-                store=store,
+                wake_fn=self.wake,
+                release_fn=self.release,
+                reconcile_fn=self.reconcile,
+                sleep=self._sleep,
+                clock=self._clock,
+                entry_point=self._entry_point,
                 wake_event=wake_event,
             )
             handlers = {}

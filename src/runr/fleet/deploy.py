@@ -12,6 +12,12 @@ from runr import safety
 from runr.fleet.models import PermanentError
 from runr.fleet.webhook import parse_bind_address
 
+_ENABLED_UNITS = (
+    "runr-fleet.service",
+    "runr-reconcile.timer",
+    "runr-health.timer",
+)
+
 
 def _safe_unit_value(value: str, label: str) -> str:
     if not value or any(ch in value for ch in ("\n", "\r", "\x00")):
@@ -19,7 +25,7 @@ def _safe_unit_value(value: str, label: str) -> str:
     return value
 
 
-def render_systemd_units(
+def _render_systemd_units(
     *,
     pools: list[str],
     executable: str,
@@ -27,7 +33,6 @@ def render_systemd_units(
     state_dir: Path,
     webhook_bind: str | None = None,
 ) -> dict[str, str]:
-    """Render runr-fleet.service, runr-reconcile.timer/.service, and runr-health.timer/.service."""
     if not pools:
         raise PermanentError("Specify at least one pool to render controller units")
     exe = _safe_unit_value(str(executable), "executable")
@@ -117,14 +122,26 @@ def render_systemd_units(
     }
 
 
-def install_systemd_units(
-    units: dict[str, str],
+def deploy_systemd_units(
     *,
+    pools: list[str],
+    executable: str,
+    config_path: Path,
+    state_dir: Path,
+    webhook_bind: str | None = None,
     unit_dir: Path | None = None,
     apply: bool = False,
     enable: bool = False,
     command: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
+    """Preview or install systemd user units for runr-fleet, reconciler, and health checks."""
+    units = _render_systemd_units(
+        pools=pools,
+        executable=executable,
+        config_path=config_path,
+        state_dir=state_dir,
+        webhook_bind=webhook_bind,
+    )
     target_dir = (
         Path.home() / ".config/systemd/user" if unit_dir is None else Path(unit_dir)
     )
@@ -132,7 +149,7 @@ def install_systemd_units(
         return {
             "mode": "preview",
             "unit_dir": str(target_dir),
-            "units": dict(units),
+            "units": units,
         }
     written: list[str] = []
     for name, content in units.items():
@@ -151,15 +168,7 @@ def install_systemd_units(
     command(["systemctl", "--user", "daemon-reload"], check=True, timeout=30)
     if enable:
         command(
-            [
-                "systemctl",
-                "--user",
-                "enable",
-                "--now",
-                "runr-fleet.service",
-                "runr-reconcile.timer",
-                "runr-health.timer",
-            ],
+            ["systemctl", "--user", "enable", "--now", *_ENABLED_UNITS],
             check=True,
             timeout=30,
         )

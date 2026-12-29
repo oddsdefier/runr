@@ -21,8 +21,7 @@ from runr.fleet.models import (
     WorkerState,
     redact,
 )
-from runr.fleet.protocols import ManagedWorker
-from runr.fleet.provider import retry_transient
+from runr.fleet.provider import ManagedHost, retry_transient
 from runr.fleet.state import FleetStore
 
 MAX_PARALLEL_SHUTDOWNS = 8
@@ -58,11 +57,9 @@ class FleetReconciler:
         self,
         fleet: FleetConfig,
         store: FleetStore,
-        provider_for: Callable[[MemberSpec], ManagedWorker],
+        provider_for: Callable[[MemberSpec], ManagedHost],
+        gh: Any,
         *,
-        list_runners_fn: Callable[[str], list[dict[str, Any]]] = github.list_runners,
-        delete_runner_fn: Callable[[str, int], bool] = github.delete_runner,
-        get_job_fn: Callable[[str, int], dict[str, Any] | None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
         entry_point: str = "cli",
@@ -70,9 +67,7 @@ class FleetReconciler:
         self.fleet = fleet
         self.store = store
         self._provider = provider_for
-        self._list_runners = list_runners_fn
-        self._delete_runner = delete_runner_fn
-        self._get_job = get_job_fn
+        self._gh = gh
         self._sleep = sleep
         self._clock = clock
         self._entry_point = entry_point
@@ -110,31 +105,13 @@ class FleetReconciler:
         repo = lease["repo"]
         rid = lease.get("runner_id")
         rname = lease.get("runner_name")
-        runners = self._list_runners(repo)
+        runners = self._gh.list_runners(repo, refresh_auth=True)
         if rid is not None:
             match = next((r for r in runners if r["id"] == rid), None)
             if match is not None:
                 return match
         if rname:
             return next((r for r in runners if r["name"] == rname), None)
-        return None
-
-    def runner_job(
-        self, repo: str, job_id: int | None, runner_id: int | None
-    ) -> dict[str, Any] | None:
-        # A queued job signals demand. GitHub may assign it to another runner.
-        if self._get_job is None or job_id is None or runner_id is None:
-            return None
-        try:
-            job = self._get_job(repo, int(job_id))
-        except Exception:
-            return None
-        if (
-            isinstance(job, dict)
-            and job.get("runner_id") == runner_id
-            and job.get("id", job_id) == job_id
-        ):
-            return job
         return None
 
     def _cancel_lease_container(
@@ -149,7 +126,7 @@ class FleetReconciler:
         prov = self._provider(member)
         if (
             access is None
-            and member.provider == "boat"
+            and prov.requires_running_for_cancel is True
             and prov.health(member).state == "stopped"
         ):
             raise PermanentError(
@@ -165,7 +142,7 @@ class FleetReconciler:
         if not runner:
             return None
         rid = runner["id"]
-        if runner["busy"] or not self._delete_runner(lease["repo"], rid):
+        if runner["busy"] or not self._gh.delete_runner(lease["repo"], rid):
             raise PermanentError(f"Recheck runner {rid} after it disconnects")
         return {"repo": lease["repo"], "id": rid, "name": runner["name"]}
 
@@ -228,7 +205,7 @@ class FleetReconciler:
                 if runner and runner["busy"]:
                     report["skipped_busy"].append(lease)
                     continue
-                job_info = self.runner_job(repo, lease.get("job_id"), rid)
+                job_info = self._gh.runner_job(repo, lease.get("job_id"), rid)
                 if apply:
                     self.store.set_worker_state(
                         lease["member"],
@@ -330,8 +307,10 @@ class FleetReconciler:
                         access = prov.refresh_access(member)
                         health = prov.health(member, access=access)
                     else:
-                        cached = getattr(type(prov), "cached_access", None)
-                        access = cached(prov, member) if cached is not None else None
+                        candidate = prov.cached_access(member)
+                        access = (
+                            candidate if isinstance(candidate, AccessHandle) else None
+                        )
                         if access is not None:
                             health = prov.health(member, access=access)
                         elif pre.caps is not None or pre.active_containers:
@@ -373,14 +352,14 @@ class FleetReconciler:
         for repo in sorted({p["repo"] for p in pools}):
             try:
                 for runner in github.stale_runners(
-                    self._list_runners(repo), prefixes=("runr-",)
+                    self._gh.list_runners(repo, refresh_auth=True), prefixes=("runr-",)
                 ):
                     if self._runner_leased(repo, runner):
                         continue
                     item = dict(repo=repo, runner_id=runner["id"], name=runner["name"])
                     report["offline_runners"].append(item)
                     if apply:
-                        if not self._delete_runner(repo, runner["id"]):
+                        if not self._gh.delete_runner(repo, runner["id"]):
                             raise PermanentError(
                                 f"Could not remove runner {runner['id']}"
                             )
@@ -543,7 +522,7 @@ class FleetReconciler:
         busy_runners: list[dict[str, Any]] = []
         for repo in sorted({p["repo"] for p in pools}):
             try:
-                runners = self._list_runners(repo)
+                runners = self._gh.list_runners(repo, refresh_auth=True)
                 for r in runners:
                     if r["busy"]:
                         busy_runners.append(
@@ -552,7 +531,7 @@ class FleetReconciler:
                 for r in github.stale_runners(runners, prefixes=("runr-",)):
                     if self._runner_leased(repo, r):
                         continue
-                    if self._delete_runner(repo, r["id"]):
+                    if self._gh.delete_runner(repo, r["id"]):
                         cleanup_results.append(
                             {"repo": repo, "id": r["id"], "name": r["name"]}
                         )

@@ -9,13 +9,11 @@ from typing import Any
 
 from runr import github, safety
 from runr.fleet.models import (
-    MemberMode,
     MemberSpec,
     NativeReport,
     ProviderConfig,
     redact,
 )
-from runr.fleet.provider import NativeProvider
 
 
 def _iso_age_seconds(value: Any, now: float) -> float | None:
@@ -32,11 +30,10 @@ def _matches_any_label(job_labels: list[str], patterns: tuple[str, ...]) -> bool
     return False
 
 
-class GitHubHostedProvider(NativeProvider):
+class GitHubHostedProvider:
     """Observes GitHub-hosted runner queues (`ubuntu-latest`, etc.) without interfering."""
 
     name = "github"
-    mode = MemberMode.NATIVE
 
     def __init__(
         self,
@@ -45,7 +42,7 @@ class GitHubHostedProvider(NativeProvider):
         read_gh: Callable[[str], Any] = github.pages,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        super().__init__(config)
+        self.config = config or ProviderConfig(name=self.name)
         self._read_gh = read_gh
         self._clock = clock
 

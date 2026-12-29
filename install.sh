@@ -130,7 +130,7 @@ PY
     local -a fleet_files=()
     if grep -q 'runr.fleet' "$stage/source/src/runr/cli.py"; then
         fleet_files=(
-            src/runr/fleet/{__init__,auth,cli,config,deploy,drain,health,models,postgres,protocols,provider,reconciler,scheduler,state,webhook}.py
+            src/runr/fleet/{__init__,auth,cli,config,deploy,drain,health,models,postgres,provider,reconciler,scheduler,state,webhook}.py
             src/runr/fleet/providers/{__init__,boat,github_hosted,ssh}.py
         )
     fi
