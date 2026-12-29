@@ -1102,6 +1102,10 @@ class FleetHighAvailabilityTests(unittest.TestCase):
                 return self._cur.rowcount
 
             def execute(self, sql, params=()):
+                if "pg_advisory_xact_lock" in sql:
+                    sql = "BEGIN IMMEDIATE"
+                elif "clock_timestamp" in sql:
+                    sql = "SELECT 140.0"
                 translated = sql.replace("%s", "?").replace(
                     "SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT"
                 )

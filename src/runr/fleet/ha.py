@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import secrets
 import socket
 import threading
 import time
-from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,18 +19,18 @@ from runr.fleet.models import (
     LeaderLease,
     PermanentError,
     StaleLeaderError,
-    WorkerState,
     redact,
 )
 from runr.fleet.state import (
+    _SCHEMA,
     EVENT_RETENTION_DAYS,
+    FleetState,
     FleetStore,
     _empty_state,
-    _percentile,
-    _pid_alive,
     _sanitize_value,
     _utc_day,
     _utc_now,
+    sqlite_backup,
 )
 
 _PG_STATEMENTS = (
@@ -109,19 +107,43 @@ _PG_STATEMENTS = (
 )
 
 
+_BACKUP_QUERIES = (
+    ("SELECT key,value_json FROM fleet_meta", "INSERT INTO meta VALUES (?,?)"),
+    (
+        "SELECT scope,leader_id,fence_token,acquired_at,expires_at FROM fleet_leader_leases",
+        "INSERT INTO leader_leases VALUES (?,?,?,?,?)",
+    ),
+    (
+        "SELECT lease_id,member,repo,state,pid,expires_at,data_json FROM fleet_leases",
+        "INSERT INTO leases VALUES (?,?,?,?,?,?,?)",
+    ),
+    ("SELECT name,data_json FROM fleet_members", "INSERT INTO members VALUES (?,?)"),
+    (
+        "SELECT day,provider,usd FROM fleet_daily_spend",
+        "INSERT INTO daily_spend VALUES (?,?,?)",
+    ),
+    (
+        "SELECT provider,until_epoch,reason FROM fleet_provider_cooldowns",
+        "INSERT INTO provider_cooldowns VALUES (?,?,?)",
+    ),
+    (
+        "SELECT id,provider,day,epoch,balance_usd FROM fleet_balance_snapshots",
+        "INSERT INTO balance_snapshots VALUES (?,?,?,?,?)",
+    ),
+    (
+        "SELECT id,epoch,ts,level,event,run_id,entry_point,provider,member,data_json FROM fleet_events",
+        "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ),
+)
+
+
 def _default_pg_connect(dsn: str) -> Any:
-    for mod_name in ("psycopg", "psycopg2"):
-        try:
-            mod = importlib.import_module(mod_name)
-            return mod.connect(dsn, connect_timeout=10)
-        except ImportError:
-            continue
-    raise PermanentError(
-        "PostgreSQL HA backend requires psycopg or psycopg2. Install 'runr[ha]'."
-    )
+    from runr.fleet.postgres import Connection
+
+    return Connection(dsn)
 
 
-class PostgresFleetStore:
+class PostgresFleetStore(FleetState):
     """Shared PostgreSQL fleet state store with atomic leader election and fencing."""
 
     def __init__(
@@ -143,6 +165,10 @@ class PostgresFleetStore:
     def _connect(self):
         conn = self._connect_fn()
         try:
+            # Serialize snapshots and elections across connections, including the
+            # first election when there is no leader row to lock yet.
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('runr.state'))")
             yield conn
             conn.commit()
         except BaseException:
@@ -153,8 +179,28 @@ class PostgresFleetStore:
 
     @contextmanager
     def flock(self, scope: str = "fleet", *, blocking: bool = False):
-        # Multi-controller coordination uses DB leader leases and transactions.
-        yield
+        # Setup needs exclusive access. Drains may overlap reconciliation and
+        # compete for leadership. Keep these locks outside state transactions.
+        conn = self._connect_fn()
+        try:
+            with conn.cursor() as cur:
+
+                def lock(name: str, *, shared: bool = False):
+                    fn = "pg_advisory_lock" if blocking else "pg_try_advisory_lock"
+                    if shared:
+                        fn += "_shared"
+                    cur.execute(f"SELECT {fn}(hashtext(%s))", ("runr." + name,))
+                    if not blocking and cur.fetchone()[0] != "t":
+                        raise PermanentError(f"Another controller holds {name}")
+
+                if scope in ("fleet-drain", "fleet-reconcile"):
+                    lock("fleet-setup", shared=True)
+                if scope != "fleet-drain":
+                    lock(scope)
+            conn.commit()
+            yield
+        finally:
+            conn.close()
 
     def _get_meta(self, cur: Any, key: str, default: Any = None) -> Any:
         cur.execute("SELECT value_json FROM fleet_meta WHERE key = %s", (key,))
@@ -173,6 +219,13 @@ class PostgresFleetStore:
             (key, json.dumps(value)),
         )
 
+    @staticmethod
+    def _now(cur: Any, now: float | None = None) -> float:
+        if now is not None:
+            return float(now)
+        cur.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())")
+        return float(cur.fetchone()[0])
+
     def _assert_fence(
         self, cur: Any, require_fence_token: int | None, *, scope: str = "fleet-drain"
     ) -> None:
@@ -180,14 +233,17 @@ class PostgresFleetStore:
             return
         meta_token = int(self._get_meta(cur, "fence_token", 0) or 0)
         cur.execute(
-            "SELECT leader_id, fence_token FROM fleet_leader_leases WHERE scope = %s",
+            "SELECT leader_id, fence_token, expires_at FROM fleet_leader_leases WHERE scope = %s",
             (scope,),
         )
         row = cur.fetchone()
         leader_token = int(row[1]) if row is not None else 0
         current = max(meta_token, leader_token)
-        if require_fence_token < current or (
-            row is not None and int(row[1]) != require_fence_token
+        if (
+            row is None
+            or require_fence_token != current
+            or leader_token != current
+            or float(row[2]) <= self._now(cur)
         ):
             raise StaleLeaderError(
                 f"Stale controller fence token {require_fence_token} (active: {current})"
@@ -201,16 +257,16 @@ class PostgresFleetStore:
         ttl_seconds: float = 60.0,
         now: float | None = None,
     ) -> LeaderLease:
-        ts = time.time() if now is None else float(now)
         lid = leader_id or f"{socket.gethostname()}:{os.getpid()}"
         with self._lock, self._connect() as conn, conn.cursor() as cur:
+            ts = self._now(cur, now)
             cur.execute(
                 "SELECT leader_id, fence_token, acquired_at, expires_at "
                 "FROM fleet_leader_leases WHERE scope = %s",
                 (scope,),
             )
             row = cur.fetchone()
-            if row is not None and float(row[3]) > ts and str(row[0]) != lid:
+            if row is not None and float(row[3]) > ts:
                 raise StaleLeaderError(
                     f"Leadership for {scope!r} is held by {row[0]!r}"
                 )
@@ -245,15 +301,20 @@ class PostgresFleetStore:
         ttl_seconds: float = 60.0,
         now: float | None = None,
     ) -> LeaderLease:
-        ts = time.time() if now is None else float(now)
-        expires_at = ts + float(ttl_seconds)
         with self._lock, self._connect() as conn, conn.cursor() as cur:
+            ts = self._now(cur, now)
+            expires_at = ts + float(ttl_seconds)
             cur.execute(
-                "SELECT leader_id, fence_token, acquired_at FROM fleet_leader_leases WHERE scope = %s",
+                "SELECT leader_id, fence_token, acquired_at, expires_at FROM fleet_leader_leases WHERE scope = %s",
                 (scope,),
             )
             row = cur.fetchone()
-            if row is None or str(row[0]) != leader_id or int(row[1]) != fence_token:
+            if (
+                row is None
+                or str(row[0]) != leader_id
+                or int(row[1]) != fence_token
+                or float(row[3]) <= ts
+            ):
                 raise StaleLeaderError(
                     f"Lost leadership for {scope!r} (token {fence_token})"
                 )
@@ -283,8 +344,8 @@ class PostgresFleetStore:
     def current_leader(
         self, scope: str = "fleet-drain", *, now: float | None = None
     ) -> LeaderLease | None:
-        ts = time.time() if now is None else float(now)
         with self._lock, self._connect() as conn, conn.cursor() as cur:
+            ts = self._now(cur, now)
             cur.execute(
                 "SELECT leader_id, fence_token, acquired_at, expires_at "
                 "FROM fleet_leader_leases WHERE scope = %s",
@@ -380,17 +441,21 @@ class PostgresFleetStore:
             state = self._read_state(cur)
             result = fn(state)
             self._write_state(cur, state)
+            self._assert_fence(cur, require_fence_token)
             return result
 
     def backup(self, destination: Path) -> Path:
-        dest = Path(destination)
-        if dest.is_symlink() or dest.parent.is_symlink():
-            raise PermanentError(f"Refusing symlinked backup path: {dest}")
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        payload = json.dumps(self.load(), indent=2, sort_keys=True) + "\n"
-        dest.write_text(payload, encoding="utf-8")
-        dest.chmod(0o600)
-        return dest
+        with (
+            sqlite_backup(destination) as dst,
+            self._lock,
+            self._connect() as conn,
+            conn.cursor() as cur,
+        ):
+            dst.executescript(_SCHEMA)
+            for read, write in _BACKUP_QUERIES:
+                cur.execute(read)
+                dst.executemany(write, cur.fetchall())
+        return Path(destination)
 
     def record_heartbeat(
         self, run_id: str, *, pid: int | None = None, now: float | None = None
@@ -409,37 +474,6 @@ class PostgresFleetStore:
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             val = self._get_meta(cur, "controller_heartbeat")
             return dict(val) if isinstance(val, dict) else None
-
-    def set_worker_state(
-        self,
-        member: str,
-        state: WorkerState | str,
-        *,
-        provider: str | None = None,
-        target: str | None = None,
-        operation: str = "",
-        deadline: float | None = None,
-        result: str = "",
-        now: float | None = None,
-    ) -> None:
-        ts = time.time() if now is None else float(now)
-        state_val = state.value if isinstance(state, WorkerState) else str(state)
-
-        def _mut(doc: dict[str, Any]) -> None:
-            entry = doc["members"].setdefault(member, {})
-            if provider is not None:
-                entry["provider"] = provider
-            if target is not None:
-                entry["target"] = target
-            entry["worker_state"] = {
-                "state": state_val,
-                "operation": redact(operation, max_len=120),
-                "deadline": round(deadline, 3) if deadline is not None else None,
-                "result": redact(result, max_len=240),
-                "updated_at": round(ts, 3),
-            }
-
-        self.update(_mut)
 
     def set_provider_cooldown(
         self, provider: str, *, until: float, reason: str = ""
@@ -522,66 +556,6 @@ class PostgresFleetStore:
             "drift_usd": round(delta - estimated, 6),
         }
 
-    def is_paused(self) -> tuple[bool, str]:
-        state = self.load()
-        return bool(state.get("paused")), str(state.get("pause_reason") or "")
-
-    def set_paused(self, paused: bool, reason: str = "") -> None:
-        def _mut(state: dict[str, Any]) -> None:
-            state["paused"] = bool(paused)
-            state["pause_reason"] = redact(reason, max_len=200) if paused else ""
-            state["paused_at"] = _utc_now() if paused else None
-
-        self.update(_mut)
-
-    def record_vm_started(
-        self,
-        member: str,
-        provider: str,
-        run_id: str,
-        *,
-        target: str,
-        pid: int | None = None,
-        fence_token: int | None = None,
-        require_fence_token: int | None = None,
-    ) -> None:
-        owner_pid = os.getpid() if pid is None else pid
-        token = self.current_fence_token() if fence_token is None else fence_token
-
-        def _mut(state: dict[str, Any]) -> None:
-            entry = state["members"].setdefault(member, {})
-            entry["provider"] = provider
-            entry["target"] = target
-            entry["started_by_fleet"] = {
-                "run_id": run_id,
-                "pid": owner_pid,
-                "fence_token": token,
-                "started_at": time.time(),
-            }
-
-        self.update(_mut, require_fence_token=require_fence_token)
-
-    def clear_vm_started(self, member: str) -> None:
-        def _mut(state: dict[str, Any]) -> None:
-            entry = state["members"].get(member)
-            if entry:
-                entry.pop("started_by_fleet", None)
-
-        self.update(_mut)
-
-    def upsert_lease(
-        self, lease: dict[str, Any], *, require_fence_token: int | None = None
-    ) -> None:
-        lease_id = str(lease["lease_id"])
-
-        def _mut(state: dict[str, Any]) -> None:
-            state["leases"][lease_id] = dict(lease)
-
-        self.update(_mut, require_fence_token=require_fence_token)
-
-    def close_lease(self, lease_id: str, status: str, detail: str = "") -> None:
-        self.update(lambda state: state["leases"].pop(lease_id, None))
-
     def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else now
         state = self.load()
@@ -602,94 +576,9 @@ class PostgresFleetStore:
             started = info.get("started_by_fleet")
             if isinstance(started, dict):
                 token = started.get("fence_token")
-                pid = started.get("pid")
-                if (active_token is not None and token != active_token) or (
-                    isinstance(pid, int) and not _pid_alive(pid)
-                ):
+                if active_token is None or token != active_token:
                     orphans.append((member, dict(info)))
         return orphans
-
-    def record_member_success(
-        self, member: str, *, health: dict[str, Any] | None = None
-    ) -> None:
-        def _mut(state: dict[str, Any]) -> None:
-            entry = state["members"].setdefault(member, {})
-            entry["circuit"] = {
-                "consecutive_failures": 0,
-                "open_until": 0.0,
-                "last_error": "",
-                "last_ok_at": _utc_now(),
-            }
-            if health is not None:
-                entry["last_health"] = health
-
-        self.update(_mut)
-
-    def record_member_failure(
-        self,
-        member: str,
-        error: str,
-        *,
-        threshold: int = 3,
-        cooldown_seconds: int = 300,
-        now: float | None = None,
-    ) -> bool:
-        ts = time.time() if now is None else now
-        opened = False
-
-        def _mut(state: dict[str, Any]) -> None:
-            nonlocal opened
-            entry = state["members"].setdefault(member, {})
-            circuit = entry.setdefault(
-                "circuit",
-                {
-                    "consecutive_failures": 0,
-                    "open_until": 0.0,
-                    "last_error": "",
-                    "last_ok_at": None,
-                },
-            )
-            failures = int(circuit.get("consecutive_failures", 0)) + 1
-            circuit["consecutive_failures"] = failures
-            circuit["last_error"] = redact(error, max_len=250)
-            if failures >= threshold:
-                circuit["open_until"] = ts + cooldown_seconds
-                opened = True
-
-        self.update(_mut)
-        return opened
-
-    def circuit_open_until(
-        self, member: str, *, now: float | None = None
-    ) -> float | None:
-        ts = time.time() if now is None else now
-        circuit = self.load().get("members", {}).get(member, {}).get("circuit")
-        if not isinstance(circuit, dict):
-            return None
-        open_until = float(circuit.get("open_until", 0.0))
-        return open_until if open_until > ts else None
-
-    def add_spend(self, provider: str, usd: float, *, day: str | None = None) -> float:
-        if usd <= 0:
-            return self.daily_spend(provider=provider, day=day)
-        bucket = _utc_day() if day is None else day
-
-        def _mut(state: dict[str, Any]) -> float:
-            spend = state["daily_spend"].setdefault(bucket, {})
-            spend[provider] = round(float(spend.get(provider, 0.0)) + usd, 6)
-            spend["_total"] = round(float(spend.get("_total", 0.0)) + usd, 6)
-            return spend[provider]
-
-        return float(self.update(_mut))
-
-    def daily_spend(
-        self, *, provider: str | None = None, day: str | None = None
-    ) -> float:
-        bucket = _utc_day() if day is None else day
-        spend = self.load().get("daily_spend", {}).get(bucket, {})
-        if provider is None:
-            return float(spend.get("_total", 0.0))
-        return float(spend.get(provider, 0.0))
 
     def emit_event(
         self,
@@ -765,120 +654,6 @@ class PostgresFleetStore:
             except json.JSONDecodeError:
                 continue
         return out
-
-    def summarize_metrics(self, *, since_hours: float = 24.0) -> dict[str, Any]:
-        events = self.read_events(since_hours=since_hours)
-        by_provider: dict[str, dict[str, Any]] = defaultdict(
-            lambda: {
-                "completed": 0,
-                "failed": 0,
-                "timeout": 0,
-                "transport_lost": 0,
-                "cancelled": 0,
-                "wake_ms": [],
-                "pickup_s": [],
-                "job_s": [],
-                "cost_usd": 0.0,
-                "circuit_trips": 0,
-                "rate_limits": 0,
-            }
-        )
-        conclusions: dict[str, int] = defaultdict(int)
-        totals: dict[str, Any] = {
-            "completed": 0,
-            "failed": 0,
-            "timeout": 0,
-            "transport_lost": 0,
-            "cancelled": 0,
-            "budget_blocks": 0,
-            "reconciled_leases": 0,
-            "emergency_stops": 0,
-            "vm_stop_failures": 0,
-            "cost_usd": 0.0,
-            "conclusions": {},
-        }
-        all_wake: list[float] = []
-        all_pickup: list[float] = []
-        all_job: list[float] = []
-        for rec in events:
-            ev = rec.get("event")
-            prov = str(rec.get("provider") or "unknown")
-            if ev == "job_finished":
-                status = str(rec.get("status") or "failed")
-                if status in totals:
-                    totals[status] += 1
-                    by_provider[prov][status] += 1
-                conclusion = rec.get("job_conclusion")
-                if isinstance(conclusion, str) and conclusion:
-                    conclusions[conclusion] += 1
-                if isinstance(rec.get("duration_s"), (int, float)):
-                    val = float(rec["duration_s"])
-                    all_job.append(val)
-                    by_provider[prov]["job_s"].append(val)
-                if isinstance(rec.get("pickup_s"), (int, float)):
-                    val = float(rec["pickup_s"])
-                    all_pickup.append(val)
-                    by_provider[prov]["pickup_s"].append(val)
-            elif ev == "member_ready" and isinstance(rec.get("wake_ms"), (int, float)):
-                val = float(rec["wake_ms"])
-                all_wake.append(val)
-                by_provider[prov]["wake_ms"].append(val)
-            elif ev == "cost_recorded" and isinstance(
-                rec.get("cost_usd"), (int, float)
-            ):
-                usd = float(rec["cost_usd"])
-                totals["cost_usd"] = round(totals["cost_usd"] + usd, 6)
-                by_provider[prov]["cost_usd"] = round(
-                    by_provider[prov]["cost_usd"] + usd, 6
-                )
-            elif ev == "circuit_opened":
-                by_provider[prov]["circuit_trips"] += 1
-            elif ev == "rate_limited":
-                by_provider[prov]["rate_limits"] += 1
-            elif ev == "budget_blocked":
-                totals["budget_blocks"] += 1
-            elif ev == "lease_reconciled":
-                totals["reconciled_leases"] += 1
-            elif ev == "emergency_stop":
-                totals["emergency_stops"] += 1
-            elif ev == "vm_stop_failed":
-                totals["vm_stop_failures"] += 1
-        totals["conclusions"] = dict(sorted(conclusions.items()))
-        providers_out = {
-            prov: {
-                "completed": s["completed"],
-                "failed": s["failed"],
-                "timeout": s["timeout"],
-                "transport_lost": s["transport_lost"],
-                "cancelled": s["cancelled"],
-                "circuit_trips": s["circuit_trips"],
-                "rate_limits": s["rate_limits"],
-                "cost_usd": s["cost_usd"],
-                "wake_ms_p50": _percentile(s["wake_ms"], 50),
-                "wake_ms_p95": _percentile(s["wake_ms"], 95),
-                "pickup_s_p50": _percentile(s["pickup_s"], 50),
-                "pickup_s_p95": _percentile(s["pickup_s"], 95),
-                "job_s_p50": _percentile(s["job_s"], 50),
-                "job_s_p95": _percentile(s["job_s"], 95),
-                "job_s_p99": _percentile(s["job_s"], 99),
-            }
-            for prov, s in sorted(by_provider.items())
-        }
-        return {
-            "since_hours": since_hours,
-            "events_scanned": len(events),
-            "totals": totals,
-            "latency": {
-                "wake_ms_p50": _percentile(all_wake, 50),
-                "wake_ms_p95": _percentile(all_wake, 95),
-                "pickup_s_p50": _percentile(all_pickup, 50),
-                "pickup_s_p95": _percentile(all_pickup, 95),
-                "job_s_p50": _percentile(all_job, 50),
-                "job_s_p95": _percentile(all_job, 95),
-                "job_s_p99": _percentile(all_job, 99),
-            },
-            "providers": providers_out,
-        }
 
 
 def open_store(

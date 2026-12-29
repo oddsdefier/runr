@@ -22,9 +22,6 @@ classifiers = [
   "Topic :: Software Development :: Build Tools",
 ]
 
-[project.optional-dependencies]
-ha = ["psycopg[binary]>=3.2"]
-
 [project.scripts]
 runr = "runr.cli:main_entry"
 runr-colab = "runr.colab:main_entry"
