@@ -174,6 +174,37 @@ class Recovery(unittest.TestCase):
             with self.subTest(before=before):
                 self.assertFalse(worker._has_bridge_guard(rules.replace(before, after)))
 
+    def test_guard_accepts_kernel_coalesced_nft_cidrs_and_ranges(self):
+        from runr import worker
+
+        kernel_output = """
+table inet ci_guard {
+\tchain input {
+\t\ttype filter hook input priority filter - 10; policy accept;
+\t\tiifname "docker0" counter packets 0 bytes 0 drop
+\t\tiifname "br-*" counter packets 0 bytes 0 drop
+\t}
+
+\tchain container_egress {
+\t\toifname "tailscale0" counter packets 0 bytes 0 drop
+\t\tip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } counter packets 0 bytes 0 drop
+\t\tip6 daddr { ::/127, ::ffff:0.0.0.0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff } counter packets 0 bytes 0 drop
+\t}
+
+\tchain forward {
+\t\ttype filter hook forward priority filter - 10; policy accept;
+\t\tiifname "docker0" jump container_egress
+\t\tiifname "br-*" jump container_egress
+\t\toifname "docker0" ct state new counter packets 0 bytes 0 drop
+\t\toifname "br-*" ct state new counter packets 0 bytes 0 drop
+\t}
+}
+"""
+        self.assertTrue(worker._has_bridge_guard(kernel_output))
+        self.assertFalse(
+            worker._has_bridge_guard(kernel_output.replace("::/127, ", "::/128, "))
+        )
+
     def test_queued_job_retries_on_another_worker_after_confirmed_cleanup(self):
         from runr.config import load_pool
         from runr.fleet.models import JobOutcome, JobStatus, StartResult

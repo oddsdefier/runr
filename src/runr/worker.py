@@ -370,7 +370,8 @@ def _input_chain_isolates_bridges(lines):
 
 
 def _egress_chain_blocks_private(lines):
-    blocked = set()
+    blocked_v4 = []
+    blocked_v6 = []
     tailscale = False
     for line in _guard_rules(lines):
         if line == 'oifname "tailscale0" drop':
@@ -379,15 +380,37 @@ def _egress_chain_blocks_private(lines):
         match = re.fullmatch(r"(ip6?) daddr (?:\{ ([^{}]+) \}|(\S+)) drop", line)
         if not match:
             return False
-        for addr in (match[2] or match[3]).split(","):
+        want_v6 = match[1] == "ip6"
+        bucket = blocked_v6 if want_v6 else blocked_v4
+        for item in (match[2] or match[3]).split(","):
+            entry = item.strip()
             try:
-                network = ipaddress.ip_network(addr.strip())
+                if "-" in entry:
+                    start_raw, end_raw = entry.split("-", 1)
+                    start = ipaddress.ip_address(start_raw.strip())
+                    end = ipaddress.ip_address(end_raw.strip())
+                    if (
+                        (start.version == 6) != want_v6
+                        or start.version != end.version
+                        or start > end
+                    ):
+                        return False
+                    bucket.extend(ipaddress.summarize_address_range(start, end))
+                else:
+                    network = ipaddress.ip_network(entry)
+                    if (network.version == 6) != want_v6:
+                        return False
+                    bucket.append(network)
             except ValueError:
                 return False
-            if (network.version == 6) != (match[1] == "ip6"):
-                return False
-            blocked.add(network)
-    return tailscale and _REQUIRED_EGRESS <= blocked
+    if not tailscale:
+        return False
+    v4 = list(ipaddress.collapse_addresses(blocked_v4))
+    v6 = list(ipaddress.collapse_addresses(blocked_v6))
+    return all(
+        any(req.subnet_of(net) for net in (v6 if req.version == 6 else v4))
+        for req in _REQUIRED_EGRESS
+    )
 
 
 def _forward_chain_isolates_bridges(lines, chains):
