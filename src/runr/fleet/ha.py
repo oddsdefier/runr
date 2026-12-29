@@ -20,6 +20,7 @@ from runr.fleet.models import (
     StaleLeaderError,
     redact,
 )
+from runr.fleet.postgres import Connection
 from runr.fleet.state import (
     _SCHEMA,
     EVENT_RETENTION_DAYS,
@@ -88,6 +89,7 @@ _PG_STATEMENTS = (
         balance_usd DOUBLE PRECISION NOT NULL
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_fleet_balance_provider_day ON fleet_balance_snapshots(provider, day, epoch)",
     """
     CREATE TABLE IF NOT EXISTS fleet_events (
         id SERIAL PRIMARY KEY,
@@ -102,6 +104,8 @@ _PG_STATEMENTS = (
         data_json TEXT NOT NULL
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_fleet_events_epoch ON fleet_events(epoch)",
+    "CREATE INDEX IF NOT EXISTS idx_fleet_events_name_epoch ON fleet_events(event, epoch)",
 )
 
 
@@ -135,25 +139,13 @@ _BACKUP_QUERIES = (
 )
 
 
-def _default_pg_connect(dsn: str) -> Any:
-    from runr.fleet.postgres import Connection
-
-    return Connection(dsn)
-
-
 class PostgresFleetStore(FleetState):
     """Shared PostgreSQL fleet state store with atomic leader election and fencing."""
 
-    def __init__(
-        self,
-        dsn: str,
-        *,
-        connect_fn: Callable[[], Any] | None = None,
-    ) -> None:
+    def __init__(self, dsn: str) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise AuthError("PostgreSQL DSN is empty")
         self._dsn = dsn.strip()
-        self._connect_fn = connect_fn or (lambda: _default_pg_connect(self._dsn))
         self._lock = threading.RLock()
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             for stmt in _PG_STATEMENTS:
@@ -161,7 +153,7 @@ class PostgresFleetStore(FleetState):
 
     @contextmanager
     def _connect(self):
-        conn = self._connect_fn()
+        conn = Connection(self._dsn)
         try:
             # Serialize snapshots and elections across connections, including the
             # first election when there is no leader row to lock yet.
@@ -179,7 +171,7 @@ class PostgresFleetStore(FleetState):
     def flock(self, scope: str = "fleet", *, blocking: bool = False):
         # Setup needs exclusive access. Drains may overlap reconciliation and
         # compete for leadership. Keep these locks outside state transactions.
-        conn = self._connect_fn()
+        conn = Connection(self._dsn)
         try:
             with conn.cursor() as cur:
 
@@ -360,14 +352,6 @@ class PostgresFleetStore(FleetState):
                 expires_at=float(row[3]),
             )
 
-    def acquire_fence_token(self, controller_id: str | None = None) -> int:
-        cid = controller_id or f"{socket.gethostname()}:{os.getpid()}"
-        with self._lock, self._connect() as conn, conn.cursor() as cur:
-            token = int(self._get_meta(cur, "fence_token", 0) or 0) + 1
-            self._set_meta(cur, "fence_token", token)
-            self._set_meta(cur, "controller_id", cid)
-            return token
-
     def current_fence_token(self) -> int:
         with self._lock, self._connect() as conn, conn.cursor() as cur:
             return int(self._get_meta(cur, "fence_token", 0) or 0)
@@ -522,23 +506,30 @@ class PostgresFleetStore(FleetState):
             rows = cur.fetchall()
         return [float(r[0]) for r in rows]
 
-    def expired_or_dead_leases(self, now: float | None = None) -> list[dict[str, Any]]:
+    def expired_or_dead_leases(
+        self,
+        now: float | None = None,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         ts = time.time() if now is None else now
-        state = self.load()
+        doc = self.load() if state is None else state
         stale = []
-        for lease in state.get("leases", {}).values():
+        for lease in doc.get("leases", {}).values():
             pid = lease.get("pid")
             expires_at = float(lease.get("expires_at", 0))
             if ts >= expires_at or (isinstance(pid, int) and pid <= 0):
                 stale.append(dict(lease))
         return stale
 
-    def orphaned_started_vms(self) -> list[tuple[str, dict[str, Any]]]:
-        state = self.load()
+    def orphaned_started_vms(
+        self, *, state: dict[str, Any] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        doc = self.load() if state is None else state
         leader = self.current_leader()
         active_token = leader.fence_token if leader else None
         orphans = []
-        for member, info in state.get("members", {}).items():
+        for member, info in doc.get("members", {}).items():
             started = info.get("started_by_fleet")
             if isinstance(started, dict):
                 token = started.get("fence_token")

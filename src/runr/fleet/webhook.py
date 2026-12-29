@@ -31,16 +31,26 @@ def load_webhook_secret() -> str:
         )
     path = Path(path_raw).expanduser()
     try:
-        info = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise AuthError(f"Webhook secret file must be a regular file: {path}")
+            if info.st_uid != os.getuid() or (info.st_mode & 0o077):
+                raise AuthError(
+                    f"Webhook secret file must be owner-only (chmod 600): {path}"
+                )
+            if info.st_size == 0 or info.st_size > MAX_SECRET_BYTES:
+                raise AuthError(f"Webhook secret file size invalid: {path}")
+            raw = stream.read(MAX_SECRET_BYTES + 1)
     except OSError as err:
         raise AuthError(f"Webhook secret file unreadable: {path}: {err}") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise AuthError(f"Webhook secret file must be a regular file: {path}")
-    if info.st_uid != os.getuid() or (info.st_mode & 0o077):
-        raise AuthError(f"Webhook secret file must be owner-only (chmod 600): {path}")
-    if info.st_size == 0 or info.st_size > MAX_SECRET_BYTES:
+    if not raw or len(raw) > MAX_SECRET_BYTES:
         raise AuthError(f"Webhook secret file size invalid: {path}")
-    secret = path.read_text(encoding="utf-8").strip()
+    try:
+        secret = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise AuthError(f"Webhook secret file is not valid UTF-8: {path}") from None
     if not secret:
         raise AuthError(f"Webhook secret file is empty: {path}")
     return secret

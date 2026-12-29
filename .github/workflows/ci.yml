@@ -80,22 +80,13 @@ jobs:
             src/runr/permanent/assets/access.sh
             src/runr/permanent/assets/bootstrap.sh
             src/runr/permanent/assets/ci-control
-            src/runr/permanent/assets/enable-images.sh
-            src/runr/permanent/assets/prepare-images.sh
             src/runr/permanent/assets/update.sh
             src/runr/permanent/assets/verify.sh
           )
           for f in "${sh_files[@]}"; do
             bash -n "$f"
           done
-          shellcheck -x -S warning \
-            install.sh \
-            src/runr/assets/prepare-host.sh \
-            src/runr/permanent/assets/access.sh \
-            src/runr/permanent/assets/bootstrap.sh \
-            src/runr/permanent/assets/ci-control \
-            src/runr/permanent/assets/update.sh \
-            src/runr/permanent/assets/verify.sh
+          shellcheck -x -S warning "${sh_files[@]}"
 
       - name: Validate Compose files
         run: |

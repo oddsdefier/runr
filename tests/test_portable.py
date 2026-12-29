@@ -82,7 +82,7 @@ class Portable(unittest.TestCase):
                 file.write_text(ticket)
                 published.set()
 
-            def assign(pool, alive):
+            def assign(pool, alive, on_registered=None):
                 self.assertTrue(alive())
                 calls.append(pool)
                 return "FAKE_JIT"

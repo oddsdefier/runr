@@ -22,7 +22,7 @@ class ColabJob(unittest.TestCase):
         )
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        self.pool = colab_job.load_pool("site")
+        self.pool = config.load_pool(config.config_path(), "site", colab=True)
         self.authorize = Mock()
         self.issue = Mock(return_value="private-registration")
         self.calls = []
@@ -198,8 +198,37 @@ class ColabJob(unittest.TestCase):
                 run.assert_called_once()
                 self.assertFalse(run.call_args.args[0][-1].exists())
 
+    def test_manual_colab_strips_dockerfile_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text("FROM scratch\n")
+            pools_path = root / "pools.json"
+            pools_path.write_text(
+                json.dumps(
+                    {
+                        "custom": {
+                            "repo": "alex/site",
+                            "dockerfile": str(dockerfile),
+                        }
+                    }
+                )
+            )
+            file = root / "job.json"
+            with (
+                patch.dict("os.environ", RUNR_CONFIG=str(pools_path)),
+                patch.object(Path, "home", return_value=root),
+                patch.object(github, "dispatch", return_value="FAKE_JIT"),
+            ):
+                colab_job.main(["custom", "--manual", "--output", str(file)])
+            raw = file.read_text()
+            data = json.loads(raw)
+            self.assertNotIn("dockerfile", data["pool"])
+            self.assertIn("dockerfile_hash", data["pool"])
+            self.assertNotIn(str(dockerfile), raw)
+
     def test_dedicated_queue_and_registration(self):
-        pool = colab_job.load_pool("site")
+        pool = config.load_pool(config.config_path(), "site", colab=True)
         job = {
             "id": 8,
             "status": "queued",

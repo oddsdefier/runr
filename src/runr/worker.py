@@ -101,7 +101,6 @@ DIGESTS = {
         "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0",
     ),
 }
-DIGEST = DIGESTS["x86_64"][1]
 ARCH_MAP = {"x64": "x86_64", "arm64": "aarch64"}
 
 
@@ -623,18 +622,6 @@ def reserved_label(label):
     }
 
 
-def image_key(pool):
-    profile = pool["image"]
-    if profile == "custom":
-        digest = pool.get("dockerfile_hash", "")
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{12}", digest):
-            raise ValueError("Custom image requires a valid dockerfile_hash")
-        return f"custom-{digest}"
-    if profile not in ("general", "browser"):
-        raise ValueError("Unknown image profile")
-    return profile
-
-
 def validate_pool(pool):
     validate_repo(pool["repo"])
     label = pool["label"]
@@ -655,7 +642,14 @@ def validate_pool(pool):
         raise ValueError(
             "Use image general, browser or custom, arch x64 or arm64, positive integer limits and a boolean gpu flag"
         )
-    key = image_key(pool)
+    profile = pool["image"]
+    if profile == "custom":
+        digest = pool.get("dockerfile_hash", "")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{12}", digest):
+            raise ValueError("Custom image requires a valid dockerfile_hash")
+        key = f"custom-{digest}"
+    else:
+        key = profile
     writers = pool.get("trusted_writers")
     if writers is not None:
         if (

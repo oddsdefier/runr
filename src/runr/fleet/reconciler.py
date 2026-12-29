@@ -506,13 +506,8 @@ class FleetReconciler:
         force: bool = False,
         pause: bool = False,
         pause_reason: str = "emergency stop",
-        apply: bool = False,
     ) -> dict[str, Any]:
         run_id = secrets.token_hex(6)
-        if not apply:
-            return preview_emergency_stop(
-                members, pools=pools, force=force, pause=pause
-            )
 
         if pause:
             self.store.set_paused(True, pause_reason)

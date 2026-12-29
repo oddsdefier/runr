@@ -127,9 +127,6 @@ Run runr COMMAND --help for options.""")
     if action in ("-V", "--version"):
         print(f"runr {__version__}")
         return
-    if action == "permanent":
-        permanent_install.main(args)
-        return
     if action in ("probe", "join"):
         worker.main(argv)
         return
@@ -139,6 +136,7 @@ Run runr COMMAND --help for options.""")
         "setup": ssh.setup_main,
         "remote": ssh.main,
         "fleet": fleet_cli.main,
+        "permanent": permanent_install.main,
         "offer": invite.main,
         "status": github.status_main,
         "cleanup": github.cleanup_main,

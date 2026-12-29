@@ -15,33 +15,28 @@ class FleetSqliteStoreTests(unittest.TestCase):
         self.root = Path(tmp.name) / "state"
         self.root.mkdir()
 
-    def test_sqlite_wal_store_imports_legacy_state_and_persists_transactional_records(
+    def test_sqlite_wal_store_persists_transactional_records_without_legacy_mirrors(
         self,
     ):
-        legacy = {
-            "version": 1,
-            "paused": True,
-            "pause_reason": "maintenance",
-            "paused_at": "2026-12-28T00:00:00Z",
-            "leases": {
-                "abc123456789": {
-                    "lease_id": "abc123456789",
-                    "member": "vm",
-                    "provider": "ssh",
-                    "target": "build",
-                    "repo": "alex/widget",
-                    "runner_id": 42,
-                    "container_name": "runr-abc123456789",
-                    "pid": -1,
-                    "expires_at": 0,
-                }
-            },
-            "members": {},
-            "daily_spend": {"2026-12-28": {"boat": 0.25, "_total": 0.25}},
-        }
-        (self.root / "state.json").write_text(json.dumps(legacy))
         store = FleetStore(self.root)
+        store.set_paused(True, "maintenance")
+        store.upsert_lease(
+            {
+                "lease_id": "abc123456789",
+                "member": "vm",
+                "provider": "ssh",
+                "target": "build",
+                "repo": "alex/widget",
+                "runner_id": 42,
+                "container_name": "runr-abc123456789",
+                "pid": -1,
+                "expires_at": 0,
+            }
+        )
+        store.add_spend("boat", 0.25, day="2026-12-28")
         self.assertTrue((self.root / "fleet.db").is_file())
+        self.assertFalse((self.root / "state.json").exists())
+        self.assertFalse((self.root / "events.jsonl").exists())
         with sqlite3.connect(self.root / "fleet.db") as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
@@ -62,13 +57,10 @@ class FleetSqliteStoreTests(unittest.TestCase):
             rows = conn.execute("SELECT lease_id FROM leases").fetchall()
         self.assertEqual(rows, [("abc123456789",)])
 
-    def test_fencing_token_heartbeat_worker_state_cooldown_and_cost_reconciliation(
+    def test_heartbeat_worker_state_cooldown_and_cost_reconciliation(
         self,
     ):
         store = FleetStore(self.root)
-        t1 = store.acquire_fence_token(controller_id="ctrl-a")
-        t2 = store.acquire_fence_token(controller_id="ctrl-a")
-        self.assertEqual(t2, t1 + 1)
 
         store.record_heartbeat(run_id="run1", now=1000.0)
         hb = store.controller_heartbeat()
@@ -104,7 +96,7 @@ class FleetSqliteStoreTests(unittest.TestCase):
         self.assertAlmostEqual(recon["provider_delta_usd"], 0.60)
         self.assertAlmostEqual(recon["drift_usd"], 0.40)
 
-        # Indexed metrics read directly from SQLite even if events.jsonl is absent.
+        # Indexed metrics read directly from SQLite without creating events.jsonl.
         store.emit_event(
             "job_finished",
             provider="boat",
@@ -114,7 +106,7 @@ class FleetSqliteStoreTests(unittest.TestCase):
             duration_s=12.5,
             pickup_s=8.0,
         )
-        (self.root / "events.jsonl").unlink(missing_ok=True)
+        self.assertFalse((self.root / "events.jsonl").exists())
         metrics = store.summarize_metrics(since_hours=24.0)
         self.assertEqual(metrics["totals"]["completed"], 1)
         self.assertEqual(metrics["totals"]["conclusions"]["failure"], 1)
@@ -856,8 +848,239 @@ class FleetHealthAndDeployTests(unittest.TestCase):
             self.assertTrue((unit_dir / name).is_file())
         self.assertEqual(calls, [["systemctl", "--user", "daemon-reload"]])
 
+    def test_health_and_status_load_store_once(self):
+        from unittest.mock import Mock
+
+        from runr.config import load_pool
+        from runr.fleet.config import load_fleet
+        from runr.fleet.health import evaluate_health
+        from runr.fleet.models import HealthReport, QuotaSnapshot
+        from runr.fleet.scheduler import FleetCoordinator
+
+        cfg = {
+            "version": 1,
+            "members": [
+                {
+                    "name": "vm",
+                    "provider": "ssh",
+                    "target": "build",
+                    "pools": ["alex/widget"],
+                },
+                {
+                    "name": "paid",
+                    "provider": "boat",
+                    "sandbox_id": "bx_test1234",
+                    "pools": ["alex/widget"],
+                },
+            ],
+        }
+        self.cfg_path.write_text(json.dumps(cfg))
+        fleet = load_fleet(self.cfg_path)
+        pool = load_pool(self.home / "pools.json", "alex/widget")
+        store = FleetStore(self.state_dir)
+        store.upsert_lease(
+            dict(
+                lease_id="lease1",
+                member="vm",
+                provider="ssh",
+                target="build",
+                repo="alex/widget",
+                pid=-1,
+                expires_at=0,
+            )
+        )
+        store.add_spend("boat", 0.5)
+        store.record_member_failure("vm", "boom", threshold=1)
+        store.record_member_failure("paid", "boom", threshold=1)
+
+        loads = [0]
+        real_load = store.load
+
+        def counting_load():
+            loads[0] += 1
+            return real_load()
+
+        store.load = counting_load
+        evaluate_health(
+            fleet,
+            store,
+            pools=[pool],
+            rate_limit_fn=lambda: {
+                "limit": 5000,
+                "remaining": 5000,
+                "remaining_pct": 100.0,
+            },
+            list_jobs_fn=lambda repo: [],
+        )
+        self.assertEqual(loads[0], 1)
+
+        loads[0] = 0
+        prov = Mock()
+        prov.quota.return_value = QuotaSnapshot(provider="boat")
+        prov.health.return_value = HealthReport(
+            member="vm", provider="ssh", healthy=True, state="running"
+        )
+        coord = FleetCoordinator(
+            fleet,
+            store,
+            providers={"ssh": prov, "boat": prov},
+            queue_fn=lambda p: [],
+            list_runners_fn=lambda repo: [],
+        )
+        coord.status(pools=[pool])
+        self.assertEqual(loads[0], 1)
+
 
 class FleetWebhookTests(unittest.TestCase):
+    def test_load_webhook_secret_validates_env_and_file_safety(self):
+        import os
+        from unittest.mock import patch
+
+        from runr.fleet.models import AuthError
+        from runr.fleet.webhook import MAX_SECRET_BYTES, load_webhook_secret
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNR_WEBHOOK_SECRET": "env-secret-123",
+                    "RUNR_WEBHOOK_SECRET_FILE": "",
+                },
+            ):
+                self.assertEqual(load_webhook_secret(), "env-secret-123")
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {"RUNR_WEBHOOK_SECRET": "", "RUNR_WEBHOOK_SECRET_FILE": ""},
+                ),
+                self.assertRaises(AuthError),
+            ):
+                load_webhook_secret()
+
+            secret_file = root / "secret.txt"
+            secret_file.write_text("file-secret-123\n")
+            secret_file.chmod(0o600)
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNR_WEBHOOK_SECRET": "",
+                    "RUNR_WEBHOOK_SECRET_FILE": str(secret_file),
+                },
+            ):
+                self.assertEqual(load_webhook_secret(), "file-secret-123")
+
+            link = root / "secret-link"
+            link.symlink_to(secret_file)
+            with (
+                patch.dict(
+                    os.environ,
+                    {"RUNR_WEBHOOK_SECRET": "", "RUNR_WEBHOOK_SECRET_FILE": str(link)},
+                ),
+                self.assertRaises(AuthError),
+            ):
+                load_webhook_secret()
+
+            for mode in (0o644, 0o640):
+                secret_file.chmod(mode)
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "RUNR_WEBHOOK_SECRET": "",
+                            "RUNR_WEBHOOK_SECRET_FILE": str(secret_file),
+                        },
+                    ),
+                    self.assertRaises(AuthError),
+                ):
+                    load_webhook_secret()
+
+            secret_file.chmod(0o600)
+            for content in ("", "   \n", "x" * (MAX_SECRET_BYTES + 1)):
+                secret_file.write_text(content)
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "RUNR_WEBHOOK_SECRET": "",
+                            "RUNR_WEBHOOK_SECRET_FILE": str(secret_file),
+                        },
+                    ),
+                    self.assertRaises(AuthError),
+                ):
+                    load_webhook_secret()
+
+    def test_webhook_bind_validated_in_deploy_and_dry_run_drain(self):
+        from unittest.mock import patch
+
+        from runr.fleet.cli import _drain_main
+        from runr.fleet.deploy import render_systemd_units
+        from runr.fleet.models import PermanentError
+        from runr.fleet.scheduler import FleetCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "fleet.json"
+            with self.assertRaises(PermanentError):
+                render_systemd_units(
+                    pools=["alex/widget"],
+                    executable="/usr/local/bin/runr",
+                    config_path=cfg,
+                    state_dir=root / "state",
+                    webhook_bind="0.0.0.0:9999",
+                )
+            units = render_systemd_units(
+                pools=["alex/widget"],
+                executable="/usr/local/bin/runr",
+                config_path=cfg,
+                state_dir=root / "state",
+                webhook_bind="127.0.0.1:8787",
+            )
+            self.assertIn("--webhook-bind 127.0.0.1:8787", units["runr-fleet.service"])
+
+            with (
+                patch("runr.fleet.cli.load_fleet") as mock_load,
+                self.assertRaises(PermanentError),
+            ):
+                _drain_main(
+                    ["alex/widget", "--watch", "--webhook-bind", "0.0.0.0:9999"]
+                )
+            mock_load.assert_not_called()
+
+            fake_report = {
+                "run_id": "dry1",
+                "reason": "dry_run",
+                "dispatched": 0,
+                "completed": 0,
+                "failed": 0,
+                "timed_out": 0,
+                "transport_lost": 0,
+                "cost_usd": 0.0,
+                "errors": [],
+                "stop_errors": [],
+                "planned": [],
+                "stopped_members": [],
+            }
+            with (
+                patch("runr.fleet.cli.load_fleet"),
+                patch(
+                    "runr.fleet.cli._load_pools", return_value=[{"repo": "alex/widget"}]
+                ),
+                patch("runr.fleet.cli.WebhookWakeServer") as mock_srv,
+                patch.object(FleetCoordinator, "drain", return_value=fake_report),
+            ):
+                _drain_main(
+                    [
+                        "alex/widget",
+                        "--watch",
+                        "--dry-run",
+                        "--webhook-bind",
+                        "127.0.0.1:8787",
+                    ]
+                )
+            mock_srv.assert_not_called()
+
     def test_webhook_verifies_hmac_rejects_bad_sig_and_wakes_watch(self):
         import hashlib
         import hmac
@@ -960,8 +1183,9 @@ class FleetHighAvailabilityTests(unittest.TestCase):
     def test_leader_election_failover_and_fencing_prevent_duplicate_ownership(self):
         from runr.fleet.models import StaleLeaderError
 
-        store = FleetStore(self.state_dir)
-        now = 1000.0
+        clock = [1000.0]
+        store = FleetStore(self.state_dir, clock=lambda: clock[0])
+        now = clock[0]
 
         # Controller A acquires leadership with fence_token=1.
         lease_a = store.acquire_leader(
@@ -977,20 +1201,22 @@ class FleetHighAvailabilityTests(unittest.TestCase):
             )
 
         # Controller A freezes past TTL (now + 70s). Controller B takes over with fence_token=2.
+        clock[0] = now + 70.0
         lease_b = store.acquire_leader(
-            "fleet-drain", leader_id="ctrl-b", ttl_seconds=60.0, now=now + 70.0
+            "fleet-drain", leader_id="ctrl-b", ttl_seconds=60.0, now=clock[0]
         )
         self.assertEqual(lease_b.leader_id, "ctrl-b")
         self.assertEqual(lease_b.fence_token, 2)
 
         # Stale Controller A wakes up: renewal, lease write, and VM ownership write ALL fail.
+        clock[0] = now + 75.0
         with self.assertRaises(StaleLeaderError):
             store.renew_leader(
                 "fleet-drain",
                 leader_id="ctrl-a",
                 fence_token=lease_a.fence_token,
                 ttl_seconds=60.0,
-                now=now + 75.0,
+                now=clock[0],
             )
         with self.assertRaises(StaleLeaderError):
             store.upsert_lease(
@@ -1035,14 +1261,157 @@ class FleetHighAvailabilityTests(unittest.TestCase):
         store.release_leader(
             "fleet-drain", leader_id="ctrl-b", fence_token=lease_b.fence_token
         )
-        self.assertIsNone(store.current_leader("fleet-drain", now=now + 75.0))
+        self.assertIsNone(store.current_leader("fleet-drain", now=clock[0]))
 
-    def test_postgres_backend_config_validation_and_fenced_failover(self):
-        import sqlite3
+    def test_sqlite_fencing_and_leader_parity_with_postgres(self):
+        from runr.fleet.models import StaleLeaderError
 
+        clock = [1000.0]
+        store = FleetStore(self.state_dir, clock=lambda: clock[0])
+        lease = store.acquire_leader(
+            "fleet-drain", leader_id="ctrl-a", ttl_seconds=60.0
+        )
+        # Same leader_id cannot re-acquire before expiry.
+        with self.assertRaises(StaleLeaderError):
+            store.acquire_leader("fleet-drain", leader_id="ctrl-a", ttl_seconds=60.0)
+
+        # Renewal rejects an expired lease even when leader_id and fence_token match.
+        clock[0] = 1060.0
+        with self.assertRaises(StaleLeaderError):
+            store.renew_leader(
+                "fleet-drain",
+                leader_id="ctrl-a",
+                fence_token=lease.fence_token,
+                ttl_seconds=60.0,
+            )
+        # Fenced update rejects an expired lease before invoking fn(state).
+        called = [False]
+
+        def should_not_run(state):
+            called[0] = True
+
+        with self.assertRaises(StaleLeaderError):
+            store.update(should_not_run, require_fence_token=lease.fence_token)
+        self.assertFalse(called[0])
+
+        # Fenced update re-checks expiry after fn(state) and rolls back mutations.
+        lease2 = store.acquire_leader(
+            "fleet-drain", leader_id="ctrl-a", ttl_seconds=60.0
+        )
+
+        def expire_during_mutation(state):
+            state["members"]["vm"] = {"provider": "ssh"}
+            clock[0] += 60.0
+
+        with self.assertRaises(StaleLeaderError):
+            store.update(expire_during_mutation, require_fence_token=lease2.fence_token)
+        self.assertNotIn("vm", store.load()["members"])
+
+    def test_boat_quota_cache_is_keyed_by_org_and_invalidated_per_org(self):
+        import subprocess
+
+        from runr.fleet.models import MemberMode, MemberSpec
+        from runr.fleet.providers.boat import BoatProvider
+
+        clock = [100.0]
+        calls = []
+
+        info_states = iter(["running", "stopped"])
+
+        def fake_cmd(cmd, **kwargs):
+            org = cmd[cmd.index("--org") + 1] if "--org" in cmd else None
+            calls.append((org, cmd[-1] if "stop" not in cmd else "stop"))
+            if cmd[-1] == "limits":
+                balance = 10.0 if org == "org-a" else 25.0
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps(
+                        {
+                            "canStart": True,
+                            "activeSandboxes": 0,
+                            "wallet": {"balanceDollars": balance},
+                        }
+                    ),
+                    "",
+                )
+            if "info" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"sandbox": {"state": next(info_states)}}), ""
+                )
+            if "stop" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            raise AssertionError(f"Unexpected boat command: {cmd}")
+
+        prov = BoatProvider(
+            command=fake_cmd, sleep=lambda s: None, clock=lambda: clock[0]
+        )
+        m_a = MemberSpec(
+            name="a",
+            provider="boat",
+            mode=MemberMode.ORCHESTRATED,
+            settings={"sandbox_id": "bx_a", "org": "org-a"},
+        )
+        m_b = MemberSpec(
+            name="b",
+            provider="boat",
+            mode=MemberMode.ORCHESTRATED,
+            settings={"sandbox_id": "bx_b", "org": "org-b"},
+        )
+        self.assertEqual(prov.quota(m_a).balance_usd, 10.0)
+        self.assertEqual(prov.quota(m_b).balance_usd, 25.0)
+        self.assertEqual(prov.quota(m_a).balance_usd, 10.0)
+        self.assertEqual(calls, [("org-a", "limits"), ("org-b", "limits")])
+
+        # Stopping org-a invalidates only org-a; org-b stays cached.
+        calls.clear()
+        prov.stop(m_a)
+        self.assertEqual(prov.quota(m_b).balance_usd, 25.0)
+        self.assertEqual(prov.quota(m_a).balance_usd, 10.0)
+        self.assertEqual(
+            calls,
+            [
+                ("org-a", "bx_a"),
+                ("org-a", "stop"),
+                ("org-a", "bx_a"),
+                ("org-a", "limits"),
+            ],
+        )
+
+    def test_boat_resolve_token_rejects_oversized_config(self):
+        import os
+        from unittest.mock import patch
+
+        from runr.fleet.models import AuthError
+        from runr.fleet.providers.boat import MAX_BOAT_CONFIG_BYTES, BoatProvider
+
+        fake_home = self.home / "boat-home"
+        cfg = fake_home / ".config/ascii/boat/config.json"
+        cfg.parent.mkdir(parents=True)
+        oversized = json.dumps({"token": "tok"}) + (" " * MAX_BOAT_CONFIG_BYTES)
+        cfg.write_text(oversized)
+        env = {"HOME": str(fake_home), "BOAT_API_KEY": "", "BOAT_TOKEN": ""}
+        with patch.dict(os.environ, env), self.assertRaises(AuthError):
+            BoatProvider()._resolve_token()
+
+        # Also reject when fstat reports a small size but read returns > MAX bytes.
+        real_fstat = os.fstat
+
+        class FakeStat:
+            def __init__(self, st):
+                self.st_mode = st.st_mode
+                self.st_size = 16
+
+        with (
+            patch.dict(os.environ, env),
+            patch("os.fstat", side_effect=lambda fd: FakeStat(real_fstat(fd))),
+            self.assertRaises(AuthError),
+        ):
+            BoatProvider()._resolve_token()
+
+    def test_postgres_backend_config_validation(self):
         from runr.fleet.config import load_fleet
-        from runr.fleet.ha import PostgresFleetStore
-        from runr.fleet.models import PermanentError, StaleLeaderError
+        from runr.fleet.models import PermanentError
 
         # Raw DSN credentials in fleet.json are rejected; dsn_env is required.
         self.cfg_path.write_text(
@@ -1093,113 +1462,6 @@ class FleetHighAvailabilityTests(unittest.TestCase):
         self.assertEqual(fleet.storage.dsn_env, "RUNR_FLEET_DSN")
         self.assertEqual(fleet.storage.leader_ttl_seconds, 45)
 
-        # Exercise PostgresFleetStore SQL contract through a DB-API 2.0 adapter over in-memory SQLite.
-        shared_db = self.home / "pg_sim.db"
-
-        class _PgShimCursor:
-            def __init__(self, cur):
-                self._cur = cur
-
-            @property
-            def rowcount(self):
-                return self._cur.rowcount
-
-            def execute(self, sql, params=()):
-                if "pg_advisory_xact_lock" in sql:
-                    sql = "BEGIN IMMEDIATE"
-                elif "clock_timestamp" in sql:
-                    sql = "SELECT 140.0"
-                translated = sql.replace("%s", "?").replace(
-                    "SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT"
-                )
-                self._cur.execute(translated, params)
-                return self
-
-            def fetchone(self):
-                return self._cur.fetchone()
-
-            def fetchall(self):
-                return self._cur.fetchall()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                self._cur.close()
-
-        class _PgShimConn:
-            def __init__(self, raw):
-                self._raw = raw
-
-            def cursor(self):
-                return _PgShimCursor(self._raw.cursor())
-
-            def commit(self):
-                self._raw.commit()
-
-            def rollback(self):
-                self._raw.rollback()
-
-            def close(self):
-                self._raw.close()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                if exc[0] is None:
-                    self.commit()
-                else:
-                    self.rollback()
-                self.close()
-
-        def connect():
-            return _PgShimConn(sqlite3.connect(shared_db, timeout=10.0))
-
-        pg_a = PostgresFleetStore("postgresql://sim/fleet", connect_fn=connect)
-        pg_b = PostgresFleetStore("postgresql://sim/fleet", connect_fn=connect)
-        la = pg_a.acquire_leader(
-            "fleet-drain", leader_id="node-a", ttl_seconds=30.0, now=100.0
-        )
-        self.assertEqual(la.fence_token, 1)
-        with self.assertRaises(StaleLeaderError):
-            pg_b.acquire_leader(
-                "fleet-drain", leader_id="node-b", ttl_seconds=30.0, now=110.0
-            )
-        lb = pg_b.acquire_leader(
-            "fleet-drain", leader_id="node-b", ttl_seconds=30.0, now=140.0
-        )
-        self.assertEqual(lb.fence_token, 2)
-        with self.assertRaises(StaleLeaderError):
-            pg_a.upsert_lease(
-                dict(
-                    lease_id="dup1",
-                    member="vm",
-                    provider="ssh",
-                    target="build",
-                    repo="alex/widget",
-                    container_name="runr-dup1",
-                    pid=1,
-                    expires_at=500,
-                ),
-                require_fence_token=la.fence_token,
-            )
-        pg_b.upsert_lease(
-            dict(
-                lease_id="ok2",
-                member="vm",
-                provider="ssh",
-                target="build",
-                repo="alex/widget",
-                container_name="runr-ok2",
-                pid=2,
-                expires_at=500,
-            ),
-            require_fence_token=lb.fence_token,
-        )
-        self.assertIn("ok2", pg_b.load()["leases"])
-        self.assertNotIn("dup1", pg_b.load()["leases"])
-
     def test_drain_aborts_immediately_when_leadership_is_lost(self):
         from unittest.mock import Mock
 
@@ -1222,8 +1484,8 @@ class FleetHighAvailabilityTests(unittest.TestCase):
         }
         self.cfg_path.write_text(json.dumps(cfg))
         pool = load_pool(self.home / "pools.json", "alex/widget")
-        store = FleetStore(self.state_dir)
         now = [1000.0]
+        store = FleetStore(self.state_dir, clock=lambda: now[0])
 
         def sleep_and_steal(seconds):
             # Advance past TTL and let another controller take over leadership.

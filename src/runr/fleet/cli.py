@@ -24,7 +24,11 @@ from runr.fleet.health import evaluate_health
 from runr.fleet.models import MemberMode, PermanentError
 from runr.fleet.scheduler import FleetCoordinator
 from runr.fleet.state import FleetStore, fleet_state_dir, has_sqlite_state
-from runr.fleet.webhook import WebhookWakeServer, load_webhook_secret
+from runr.fleet.webhook import (
+    WebhookWakeServer,
+    load_webhook_secret,
+    parse_bind_address,
+)
 
 
 def _load_pools(
@@ -245,8 +249,10 @@ def _drain_main(argv: list[str]) -> None:
     )
     parser.add_argument("--json", action="store_true", help="emit JSON summary")
     args = parser.parse_args(argv)
-    if args.webhook_bind and not args.watch:
-        parser.error("--webhook-bind requires --watch")
+    if args.webhook_bind is not None:
+        if not args.watch:
+            parser.error("--webhook-bind requires --watch")
+        parse_bind_address(args.webhook_bind)
     fleet = load_fleet()
     pools = _load_pools(args.pools, trusted_writers=args.trusted_writer)
     coord = FleetCoordinator(fleet, get_job_fn=github.get_job)
@@ -460,7 +466,7 @@ def _reconcile_main(argv: list[str]) -> None:
 def _metrics_main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="runr fleet metrics",
-        description="Summarize job outcomes, latency percentiles, circuit trips, and spend from events.jsonl.",
+        description="Summarize job outcomes, latency percentiles, circuit trips, and spend from the fleet state store.",
         allow_abbrev=False,
     )
     parser.add_argument(

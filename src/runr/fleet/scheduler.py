@@ -81,11 +81,6 @@ class FleetCoordinator:
             self._store = open_store(self.fleet)
         return self._store
 
-    @store.setter
-    def store(self, value: Any) -> None:
-        self._store = value
-        self._reconciler = None
-
     @property
     def reconciler(self) -> FleetReconciler:
         if self._reconciler is None:
@@ -101,10 +96,6 @@ class FleetCoordinator:
                 entry_point=self._entry_point,
             )
         return self._reconciler
-
-    @reconciler.setter
-    def reconciler(self, value: FleetReconciler) -> None:
-        self._reconciler = value
 
     def refresh_github_auth(self) -> None:
         if self._github_auth is not None:
@@ -216,10 +207,11 @@ class FleetCoordinator:
         if not apply:
             return self._setup(member_names, pools, apply=False)
         with self.store.flock("fleet-setup"):
+            state = self.store.load()
             if (
-                self.store.is_paused()[0]
-                or self.store.load()["leases"]
-                or self.store.orphaned_started_vms()
+                state.get("paused")
+                or state["leases"]
+                or self.store.orphaned_started_vms(state=state)
             ):
                 raise PermanentError(
                     "Check fleet status and reconcile pending work before setup"
@@ -298,8 +290,8 @@ class FleetCoordinator:
             str(state.get("pause_reason") or ""),
         )
         now = self._clock()
-        expired = self.store.expired_or_dead_leases(now=now)
-        orphans = self.store.orphaned_started_vms()
+        expired = self.store.expired_or_dead_leases(now=now, state=state)
+        orphans = self.store.orphaned_started_vms(state=state)
 
         pool_views: list[dict[str, Any]] = []
         runners_by_repo: dict[str, list[dict[str, Any]]] = {}
@@ -378,7 +370,9 @@ class FleetCoordinator:
                             "provider": member.provider,
                             "error": redact(str(err), max_len=200),
                         }
-                circuit_open = self.store.circuit_open_until(member.name, now=now)
+                circuit_open = self.store.circuit_open_until(
+                    member.name, now=now, state=state
+                )
                 member_state = state.get("members", {}).get(member.name, {})
                 try:
                     health = prov.health(member)
@@ -449,7 +443,7 @@ class FleetCoordinator:
                         }
                     )
 
-        day_spend = self.store.daily_spend()
+        day_spend = self.store.daily_spend(state=state)
         leader = self.store.current_leader("fleet-drain", now=now)
         return {
             "config": str(self.fleet.path),
@@ -461,7 +455,8 @@ class FleetCoordinator:
             "daily_spend_usd": round(day_spend, 4),
             "daily_budget_usd": self.fleet.defaults.max_daily_usd,
             "cost_reconciliation": {
-                prov: self.store.reconcile_cost(prov) for prov in sorted(quotas)
+                prov: self.store.reconcile_cost(prov, state=state)
+                for prov in sorted(quotas)
             },
             "leases": list(state["leases"].values()),
             "active_leases": len(state.get("leases", {})),
@@ -540,7 +535,6 @@ class FleetCoordinator:
             force=force,
             pause=pause,
             pause_reason=pause_reason,
-            apply=apply,
         )
 
     def drain(

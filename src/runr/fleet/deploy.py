@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from runr.fleet.models import PermanentError
+from runr.fleet.webhook import parse_bind_address
 
 
 def _safe_unit_value(value: str, label: str) -> str:
@@ -26,8 +27,6 @@ def render_systemd_units(
     config_path: Path,
     state_dir: Path,
     webhook_bind: str | None = None,
-    reconcile_interval: str = "2min",
-    health_interval: str = "1min",
 ) -> dict[str, str]:
     """Render runr-fleet.service, runr-reconcile.timer/.service, and runr-health.timer/.service."""
     if not pools:
@@ -39,9 +38,11 @@ def render_systemd_units(
     pool_flags = " ".join(
         f"--pool {shlex.quote(_safe_unit_value(p, 'pool'))}" for p in pools
     )
+    if webhook_bind is not None:
+        parse_bind_address(webhook_bind)
     webhook_flag = (
         f" --webhook-bind {shlex.quote(_safe_unit_value(webhook_bind, 'webhook_bind'))}"
-        if webhook_bind
+        if webhook_bind is not None
         else ""
     )
     env_block = (
@@ -82,7 +83,7 @@ def render_systemd_units(
         "Description=Periodic runr fleet reconciliation\n\n"
         "[Timer]\n"
         "OnBootSec=1min\n"
-        f"OnUnitActiveSec={_safe_unit_value(reconcile_interval, 'reconcile_interval')}\n"
+        "OnUnitActiveSec=2min\n"
         "Persistent=true\n\n"
         "[Install]\n"
         "WantedBy=timers.target\n"
@@ -103,7 +104,7 @@ def render_systemd_units(
         "Description=Periodic runr fleet health check\n\n"
         "[Timer]\n"
         "OnBootSec=1min\n"
-        f"OnUnitActiveSec={_safe_unit_value(health_interval, 'health_interval')}\n"
+        "OnUnitActiveSec=1min\n"
         "Persistent=true\n\n"
         "[Install]\n"
         "WantedBy=timers.target\n"

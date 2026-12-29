@@ -198,17 +198,6 @@ def ssh_command(target, *, config_file=None):
     return cmd
 
 
-def pool_projects(pools):
-    projects = []
-    for pool in pools:
-        if "exclusive_label" in pool:
-            raise ValueError("Expected a regular runner pool")
-        project = worker.validate_pool(pool)
-        if project not in projects:
-            projects.append(project)
-    return projects
-
-
 ELEVATE = (
     'sh -c \'if [ "$(id -u)" -eq 0 ]; then exec bash -s -- prepare-remote-host root; '
     'else exec sudo -n bash -s -- prepare-remote-host "$(id -un)"; fi\''
@@ -248,7 +237,13 @@ def check_host(ssh, pools, command, *, work_dir=None):
 
 def setup(target, pools=(), apply=False, command=subprocess.run):
     validate_target(target)
-    projects = pool_projects(pools)
+    projects = []
+    for pool in pools:
+        if "exclusive_label" in pool:
+            raise ValueError("Expected a regular runner pool")
+        project = worker.validate_pool(pool)
+        if project not in projects:
+            projects.append(project)
     images = [worker.image_tag(project) for project in projects]
     if not apply:
         return {"mode": "preview", "target": target, "images": images}

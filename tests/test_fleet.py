@@ -146,11 +146,13 @@ if 'python3 -IB' in cmd:
         )
         self.assertNotIn(
             "private-ticket",
-            (self.state / "events.jsonl").read_text()
+            json.dumps(FleetStore(self.state).read_events())
             + result.stdout
             + result.stderr
             + self.log.read_text(),
         )
+        self.assertFalse((self.state / "events.jsonl").exists())
+        self.assertFalse((self.state / "state.json").exists())
 
     def test_concurrent_previews_reserve_budget_before_starting(self):
         member = self.config["members"][0]
@@ -175,11 +177,13 @@ if 'python3 -IB' in cmd:
             runner_id=42,
             container_name="runr-abcdef123456",
         )
-        state = self.state / "state.json"
-        state.write_text(json.dumps(dict(version=1, leases={lease["lease_id"]: lease})))
+        from runr.fleet.state import FleetStore
+
+        store = FleetStore(self.state)
+        store.upsert_lease(lease)
         result = self.cli("reconcile", "--apply")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(lease["lease_id"], json.loads(state.read_text())["leases"])
+        self.assertIn(lease["lease_id"], store.load()["leases"])
         self.assertNotIn("ssh ", self.log.read_text())
 
     def test_failed_ssh_job_reports_failure_and_removes_own_container(self):
@@ -240,11 +244,13 @@ if 'python3 -IB' in cmd:
             runner_id=42,
             container_name="runr-abcdef123456",
         )
-        state = self.state / "state.json"
-        state.write_text(json.dumps(dict(version=1, leases={lease["lease_id"]: lease})))
+        from runr.fleet.state import FleetStore
+
+        store = FleetStore(self.state)
+        store.upsert_lease(lease)
         result = self.cli("stop", "--all", "--pause", "--apply")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(lease["lease_id"], json.loads(state.read_text())["leases"])
+        self.assertIn(lease["lease_id"], store.load()["leases"])
         self.assertNotEqual(self.cli("drain", REPO).returncode, 0)
 
     def test_boat_resumes_refreshes_pins_and_confirms_shutdown(self):
@@ -997,6 +1003,7 @@ if 'python3 -IB' in cmd:
         from runr.fleet.scheduler import FleetCoordinator
         from runr.fleet.state import FleetStore
 
+        self.config["storage"] = {"backend": "sqlite", "leader_ttl_seconds": 7200}
         self.config["members"] = [
             dict(
                 name="paid",
@@ -1062,7 +1069,7 @@ if 'python3 -IB' in cmd:
         prov = FakeBoat(clock=lambda: now[0])
         coord = FleetCoordinator(
             load_fleet(self.path),
-            FleetStore(self.state),
+            FleetStore(self.state, clock=lambda: now[0]),
             providers={"boat": prov},
             queue_fn=lambda p: queue.copy(),
             dispatch_fn=dispatch,
@@ -1101,6 +1108,7 @@ if 'python3 -IB' in cmd:
         from runr.fleet.state import FleetStore
 
         # Subtest 1: warm reuse when max_job_seconds=1800 and 3000s remain
+        self.config["storage"] = {"backend": "sqlite", "leader_ttl_seconds": 3600}
         self.config["members"] = [
             dict(
                 name="paid",
@@ -1164,7 +1172,7 @@ if 'python3 -IB' in cmd:
 
         coord = FleetCoordinator(
             load_fleet(self.path),
-            FleetStore(self.home / "state-warm"),
+            FleetStore(self.home / "state-warm", clock=lambda: now[0]),
             providers={"boat": WarmBoat(clock=lambda: now[0])},
             queue_fn=lambda p: queue.copy(),
             dispatch_fn=dispatch,
@@ -1215,7 +1223,7 @@ if 'python3 -IB' in cmd:
 
         coord2 = FleetCoordinator(
             load_fleet(self.path),
-            FleetStore(self.home / "state-unowned"),
+            FleetStore(self.home / "state-unowned", clock=lambda: now[0]),
             providers={"boat": ExpiringUnownedBoat(clock=lambda: now[0])},
             queue_fn=lambda p: [99],
             dispatch_fn=dispatch_unowned,
@@ -1288,7 +1296,7 @@ if 'python3 -IB' in cmd:
 
         coord = FleetCoordinator(
             load_fleet(self.path),
-            FleetStore(self.state),
+            FleetStore(self.state, clock=lambda: now[0]),
             providers={"ssh": prov},
             queue_fn=queue,
             dispatch_fn=dispatch,
