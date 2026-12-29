@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from runr import config as pool_config
+from runr import github
 from runr.fleet.config import (
     audit_security_posture,
     default_fleet_template,
@@ -224,11 +225,19 @@ def _drain_main(argv: list[str]) -> None:
         help="restrict dispatch to named fleet member(s)",
     )
     parser.add_argument("--trusted-writer", action="append", default=[])
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--apply",
+        dest="dry_run",
+        action="store_false",
+        help="dispatch jobs and manage workers",
+    )
+    mode.add_argument(
         "--dry-run",
         action="store_true",
-        help="show planned member dispatch without waking VMs or registering runners",
+        help="preview dispatch without waking workers or registering runners (default)",
     )
+    parser.set_defaults(dry_run=True)
     parser.add_argument(
         "--webhook-bind",
         default=None,
@@ -240,7 +249,7 @@ def _drain_main(argv: list[str]) -> None:
         parser.error("--webhook-bind requires --watch")
     fleet = load_fleet()
     pools = _load_pools(args.pools, trusted_writers=args.trusted_writer)
-    coord = FleetCoordinator(fleet)
+    coord = FleetCoordinator(fleet, get_job_fn=github.get_job)
     webhook_server = None
     if args.webhook_bind and not args.dry_run:
         webhook_server = WebhookWakeServer(
@@ -273,6 +282,8 @@ def _drain_main(argv: list[str]) -> None:
             f"failed={report['failed']} timeout={report['timed_out']} "
             f"transport_lost={report['transport_lost']} cost=${report['cost_usd']:.4f}"
         )
+        if args.dry_run:
+            print("Preview only. Pass --apply to dispatch jobs.")
         for p in report.get("planned", ()):
             print(
                 f"  plan: pool={p['pool']} -> {p['member']} ({p['provider']}, prio={p['priority']}, ${p['hourly_usd']:.3f}/h)"
@@ -306,7 +317,7 @@ def _stop_main(argv: list[str]) -> None:
     parser.add_argument(
         "--pause",
         action="store_true",
-        help="pause new drains until you run fleet unpause",
+        help="pause new drains until you run fleet unpause --apply",
     )
     parser.add_argument(
         "--reason", default="emergency stop", help="reason recorded with --pause"
@@ -344,7 +355,9 @@ def _stop_main(argv: list[str]) -> None:
         print("Preview only. Pass --apply to execute.")
         return
     if report["paused"]:
-        print("Fleet paused. Run 'runr fleet unpause' when ready to resume drains.")
+        print(
+            "Fleet paused. Run 'runr fleet unpause --apply' when ready to resume drains."
+        )
     for item in report["stopped"]:
         print(f"  {item['member']} ({item['provider']}): {item['detail']}")
     for r in report["deleted_runners"]:
@@ -367,14 +380,20 @@ def _default_store():
 
 
 def _unpause_main(argv: list[str]) -> None:
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="runr fleet unpause",
+        allow_abbrev=False,
         description="Clear the fleet emergency pause latch.",
-    ).parse_args(argv)
+    )
+    parser.add_argument("--apply", action="store_true", help="resume scheduling")
+    args = parser.parse_args(argv)
     store = _default_store()
     paused, reason = store.is_paused()
     if not paused:
         print("Fleet is not paused.")
+        return
+    if not args.apply:
+        print("Preview only. Pass --apply to resume scheduling.")
         return
     store.set_paused(False)
     print(f"Resumed fleet (was: {reason or 'paused'}).")
@@ -402,7 +421,7 @@ def _reconcile_main(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     fleet = load_fleet()
     pools = _load_pools(args.pool)
-    coord = FleetCoordinator(fleet)
+    coord = FleetCoordinator(fleet, get_job_fn=github.get_job)
     report = coord.reconcile(
         pools=pools, apply=args.apply, check_inventory=args.inventory
     )
@@ -672,7 +691,11 @@ def _backup_main(argv: list[str]) -> None:
         allow_abbrev=False,
     )
     parser.add_argument("output", type=Path, help="destination .db file path")
+    parser.add_argument("--apply", action="store_true", help="write the SQLite backup")
     args = parser.parse_args(argv)
+    if not args.apply:
+        print(f"Preview only. Pass --apply to write a SQLite backup to {args.output}.")
+        return
     dest = _default_store().backup(args.output)
     print(f"Wrote consistent fleet state backup to {dest}")
 
@@ -686,15 +709,15 @@ def main(argv: list[str]) -> None:
   runr fleet setup [MEMBER...] [--pool P] [--apply] Provision orchestrated members
   runr fleet status [--pool P] [--json]             Unified health, queues, quotas, spend
   runr fleet health [--pool P] [--json]             Evaluate SLO alerts, API budget, cost drift
-  runr fleet drain POOL... [--watch] [--dry-run]    Wake, refresh, drain concurrently, stop
+  runr fleet drain POOL... [--watch] [--apply]      Preview or dispatch queued jobs
   runr fleet stop [MEMBER...] [--all] [--pause] [--apply]
                                                     Stop VMs and optionally pause drains
-  runr fleet unpause                                Clear emergency pause latch
+  runr fleet unpause [--apply]                      Clear emergency pause latch
   runr fleet reconcile [--pool P] [--inventory] [--apply]
                                                     Clean up crashed leases and leaked VMs
   runr fleet metrics [--since HOURS] [--json]       Job outcomes, percentiles, and spend
   runr fleet deploy --pool P [--apply]              Preview/install systemd controller units
-  runr fleet backup OUTPUT.db                       Write atomic SQLite state backup
+  runr fleet backup OUTPUT.db [--apply]             Write atomic SQLite state backup
   runr fleet workflow POOL [--mode hybrid]          Print hybrid/native/orchestrated runs-on
   runr fleet doctor                                 Check fleet config and provider CLIs
 

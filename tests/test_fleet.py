@@ -36,6 +36,8 @@ elif 'generate-jitconfig' in cmd:
     print(json.dumps(dict(encoded_jit_config="private-ticket",runner={"id":123})))
 elif 'actions/runners' in cmd:
     print('[{"runners":[{"id":88,"name":"runr-widget-other","status":"offline","busy":false}]}]')
+elif 'actions/jobs/' in cmd:
+    print(json.dumps(dict(runner_id=123,status='completed',conclusion='failure')))
 elif 'jobs?' in cmd:
     labels = ['self-hosted','linux','x64','single-job','widget']
     print(json.dumps([{'jobs':[dict(id=i,labels=labels,status='queued') for i in range(int(os.getenv('JOBS',0)))]}]))
@@ -81,8 +83,30 @@ with open('calls','a') as f:
             timeout=12,
         )
 
+    def test_mutating_commands_default_to_preview(self):
+        from runr.fleet.state import FleetStore
+
+        store = FleetStore(self.state)
+        with self.subTest(command="unpause"):
+            store.set_paused(True, "maintenance")
+            self.assertEqual(self.cli("unpause").returncode, 0)
+            self.assertTrue(store.is_paused()[0])
+            self.assertEqual(self.cli("unpause", "--apply").returncode, 0)
+            self.assertFalse(store.is_paused()[0])
+        with self.subTest(command="backup"):
+            backup = self.home / "backup.db"
+            self.assertEqual(self.cli("backup", backup).returncode, 0)
+            self.assertFalse(backup.exists())
+            self.assertEqual(self.cli("backup", backup, "--apply").returncode, 0)
+            self.assertTrue(backup.exists())
+        with self.subTest(command="drain"):
+            result = self.cli("drain", REPO, "--json", JOBS="1")
+            self.assertTrue(json.loads(result.stdout)["dry_run"])
+            self.assertNotIn("ssh ", self.log.read_text())
+            self.assertFalse(store.read_events())
+
     def test_empty_drain_does_not_touch_other_registrations(self):
-        result = self.cli("drain", REPO, "--json")
+        result = self.cli("drain", REPO, "--apply", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["reason"], "empty_queue")
         self.assertNotIn("DELETE", self.log.read_text())
@@ -109,9 +133,17 @@ if 'python3 -IB' in cmd:
         print('{"cpu":4,"ram_gib":6,"disk_gib":42,"arch":"x86_64","docker":true,"ci_guard":true}')
 """,
         )
-        result = self.cli("drain", REPO, "--max-jobs", "1", "--json", JOBS="1")
+        result = self.cli(
+            "drain", REPO, "--apply", "--max-jobs", "1", "--json", JOBS="1"
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["completed"], 1)
+        from runr.fleet.state import FleetStore
+
+        self.assertEqual(
+            FleetStore(self.state).summarize_metrics()["totals"]["conclusions"],
+            {"failure": 1},
+        )
         self.assertNotIn(
             "private-ticket",
             (self.state / "events.jsonl").read_text()
@@ -160,7 +192,9 @@ if 'python3 -IB' in cmd:
     print('{"cpu":4,"ram_gib":6,"disk_gib":42,"arch":"x86_64","docker":true,"ci_guard":true}')
 """,
         )
-        result = self.cli("drain", REPO, "--max-jobs", "1", "--json", JOBS="1")
+        result = self.cli(
+            "drain", REPO, "--apply", "--max-jobs", "1", "--json", JOBS="1"
+        )
         self.assertEqual(json.loads(result.stdout)["transport_lost"], 1)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
@@ -487,7 +521,9 @@ if 'python3 -IB' in cmd:
     print('{"cpu":4,"ram_gib":6,"disk_gib":42,"arch":"x86_64","docker":true,"ci_guard":true}')
 """,
         )
-        result = self.cli("drain", REPO, "--max-jobs", "2", "--json", JOBS="2")
+        result = self.cli(
+            "drain", REPO, "--apply", "--max-jobs", "2", "--json", JOBS="2"
+        )
         self.assertNotEqual(result.returncode, 0)
         report = json.loads(result.stdout)
         self.assertEqual((report["completed"], report["failed"]), (1, 1), report)

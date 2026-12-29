@@ -831,7 +831,9 @@ class FleetHealthAndDeployTests(unittest.TestCase):
                 "runr-health.timer",
             },
         )
-        self.assertIn("fleet drain alex/widget --watch", units["runr-fleet.service"])
+        self.assertIn(
+            "fleet drain alex/widget --watch --apply", units["runr-fleet.service"]
+        )
         self.assertIn(
             "fleet reconcile --inventory --apply", units["runr-reconcile.service"]
         )

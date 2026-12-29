@@ -59,7 +59,7 @@ def render_systemd_units(
         f"{env_block}"
         "UMask=0077\n"
         "NoNewPrivileges=yes\n"
-        f"ExecStart={shlex.quote(exe)} fleet drain {pool_args} --watch{webhook_flag}\n"
+        f"ExecStart={shlex.quote(exe)} fleet drain {pool_args} --watch --apply{webhook_flag}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n"
         "TimeoutStopSec=180\n\n"

@@ -7,15 +7,19 @@ Use these procedures for production incidents on a single-controller `runr fleet
 Take regular consistent SQLite backups from the active controller:
 
 ```sh
-./runr fleet backup ~/.local/state/runr/fleet-backup-$(date -u +%Y%m%dT%H%M%SZ).db
+./runr fleet backup ~/.local/state/runr/fleet-backup-$(date -u +%Y%m%dT%H%M%SZ).db --apply
 ```
+
+PostgreSQL exports all fleet tables to the same SQLite format.
+Stop all controllers before restoring. Choose SQLite storage and use a fresh state directory without old JSON mirrors.
+Use native PostgreSQL backups to restore a shared PostgreSQL database.
 
 To move to a replacement Linux controller:
 
 1. Stop scheduling on the old controller (if reachable):
    ```sh
    systemctl --user stop runr-fleet.service runr-reconcile.timer runr-health.timer
-   ./runr fleet backup /tmp/fleet.db
+   ./runr fleet backup /tmp/fleet.db --apply
    ```
 2. Copy `~/.config/runr/fleet.json`, `~/.config/runr/pools.json`, and `/tmp/fleet.db` (mode `0600`) to the new host. Do not copy raw credentials into git.
 3. Place `fleet.db` at `~/.local/state/runr/fleet/fleet.db` (`chmod 600`), install `gh`, `ssh`, `boat`, and `openssl`, and authenticate.
@@ -97,7 +101,7 @@ When using `"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "lea
 3. To roll back code:
    ```sh
    systemctl --user stop runr-fleet.service
-   ./runr fleet backup /tmp/pre-rollback.db
+   ./runr fleet backup /tmp/pre-rollback.db --apply
    git checkout <previous-known-good-tag>
    ./runr fleet doctor
    systemctl --user start runr-fleet.service
@@ -123,5 +127,5 @@ When using `"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "lea
    ```
 5. Clear the pause latch only after `reconcile` reports zero errors:
    ```sh
-   ./runr fleet unpause
+   ./runr fleet unpause --apply
    ```

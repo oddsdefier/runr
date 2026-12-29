@@ -24,7 +24,7 @@ GitHub [matches runner labels](https://docs.github.com/en/actions/how-tos/manage
 Changing the workflow affects future runs. A queued job cannot switch providers by changing its labels mid-run.
 
 **Multi-job and database workflows.** General jobs use `[self-hosted, linux, x64, single-job, widget]`.
-Use `./runr fleet drain alex/widget --watch` to catch later jobs after dependencies finish.
+Use `./runr fleet drain alex/widget --watch --apply` to catch later jobs after dependencies finish.
 Keep database jobs (`widget-db`) on a [permanent DB worker](permanent.md). Fleet containers lack the isolated Docker engine those jobs require.
 
 ## Prepare workers once
@@ -55,25 +55,29 @@ Setup leaves already running machines on. Run setup again after changing images 
 ./runr fleet status --pool alex/widget --json
 ./runr fleet health --pool alex/widget --json
 ./runr fleet drain alex/widget --dry-run
-./runr fleet drain alex/widget --watch --max-minutes 60 --max-jobs 10 --max-usd 0.50
+./runr fleet drain alex/widget --watch --apply --max-minutes 60 --max-jobs 10 --max-usd 0.50
 ./runr fleet metrics --since 24 --json
 ./runr fleet deploy --pool alex/widget
-./runr fleet backup ~/.local/state/runr/fleet-backup.db
+./runr fleet backup ~/.local/state/runr/fleet-backup.db --apply
 ```
 
 For production operation on a dedicated Linux controller, `./runr fleet deploy --pool alex/widget --apply --enable` installs `runr-fleet.service`, `runr-reconcile.timer`, and `runr-health.timer`.
-Reconciliation uses its own lock (`fleet-reconcile`), so `runr-reconcile.timer` cleans up crashed leases and stray containers (`--inventory`) without colliding with a running `drain --watch`.
+Reconciliation uses its own lock (`fleet-reconcile`), so `runr-reconcile.timer` cleans up crashed leases and stray containers (`--inventory`) without colliding with a running `drain --watch --apply`.
 To cut pickup latency without polling faster, pass `--webhook-bind 127.0.0.1:8787` with `RUNR_WEBHOOK_SECRET_FILE` (chmod 600) behind TLS; valid HMAC-SHA256 `workflow_job` `queued` events wake watch mode immediately while periodic polling remains as reconciliation.
 Configure optional `github_app` (`app_id`, `installation_id`, `private_key_path`) in `fleet.json` to mint short-lived installation tokens instead of long-lived CLI credentials.
+For GitHub App dispatch, configure trusted writers. The owner-only check requires a personal GitHub login.
 See [fleet-runbooks.md](fleet-runbooks.md) for controller replacement, credential rotation, outages, rollback, and emergency shutdown procedures.
 
-A dry run reads GitHub and plans the first batch. A normal drain exits when the queue empties.
+Drain, backup and unpause preview changes by default. Pass `--apply` to make changes.
+Add `--apply` to existing drain services before restarting them. New service files include it.
+A drain preview reads GitHub and plans the first batch. An applied drain exits when the queue empties.
 Use `--watch` for workflows with dependent jobs. Pass several pools together to share capacity.
 Use `--member boat-primary` to select a worker. Restrict team repositories with [trusted writers](../README.md#set-up-the-controller).
 
 Ctrl-C, SIGTERM and the time limit stop new assignments. Running workers finish under their own timeouts.
 The job limit counts attempts, including failed starts. Check GitHub for test results.
 A completed worker means its runner process exited cleanly. GitHub can still report failing tests.
+Metrics include a GitHub conclusion only when the job identifies the same runner and reports a result.
 
 ## Stop and recover
 
@@ -82,7 +86,7 @@ A completed worker means its runner process exited cleanly. GitHub can still rep
 ./runr fleet status --json
 ./runr fleet reconcile
 ./runr fleet reconcile --apply
-./runr fleet unpause
+./runr fleet unpause --apply
 ```
 
 Emergency stop separates container cancellation, provider shutdown, and GitHub registration cleanup.
@@ -132,14 +136,28 @@ SSH authentication or host-key errors stop immediately without invoking `start_c
 The controller records start intent before requesting power and registration intent (with a unique `runner_name`) before calling GitHub.
 If persisting a returned `runner_id` fails, it attempts immediate deletion on GitHub; incomplete registrations recover by `runner_name` during `reconcile`.
 Before registration, health checks verify active `ci_guard` firewall rules (`require_firewall: true` by default). Each container also receives a worker-side execution deadline so hung jobs self-terminate even if SSH drops.
+The firewall check requires the full [bridge rules](../src/runr/assets/guard.nft), including loopback, mapped IPv6 and Tailscale blocks.
+The check rejects rules it cannot verify. Review custom rules before upgrading workers.
 Watch mode classifies GitHub auth, rate-limit, server, and transport failures separately: auth and 404 errors drop only that pool, while rate limits and temporary failures keep the pool scheduled with individual backoff deadlines.
 Multiple pools in the same repository share one GitHub queue snapshot per poll, and idle watch drains back off from `poll_interval_seconds` (20s) up to `max_poll_interval_seconds` (60s).
-It skips failed workers for the remaining drain. Three consecutive failures open a five-minute cooldown across drains.
+After cleanup, another worker can take a job that remains queued.
+An open lease blocks reassignment until cleanup succeeds. Watch mode checks leases on every poll.
+The scheduler skips failed workers for the remaining drain. Three consecutive failures open a five-minute cooldown across drains.
 A provider rate limit delays new starts there. A fresh drain checks GitHub again before registering workers.
 
 State lives in SQLite WAL (`fleet.db`) under `~/.local/state/runr/fleet` unless you set `RUNR_FLEET_STATE_DIR`, with `state.json` and rotating `events.jsonl` mirrors for quick inspection.
 Keep this directory private (`0700`). SQLite records leader leases, monotonic fencing tokens, controller heartbeats, explicit worker states, persisted provider cooldowns, indexed event metrics (separating worker exit status from GitHub job conclusions), and provider balance snapshots for cost-drift reconciliation.
-For multi-controller HA, install `runr[ha]` (`psycopg`) and configure `"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "leader_ttl_seconds": 60}` in `fleet.json`; leader election and strict fence-token enforcement prevent stale controllers from duplicating ownership during failover.
+For multiple controllers, install the PostgreSQL client library (`libpq.so.5`) on each Linux controller.
+Set `RUNR_FLEET_DSN` privately and add this field to `fleet.json`.
+
+```json
+{"storage": {"backend": "postgres", "dsn_env": "RUNR_FLEET_DSN", "leader_ttl_seconds": 60}}
+```
+
+Use a direct database connection or session pooling. Setup and reconciliation use session locks.
+PostgreSQL serializes state changes and uses its clock to reject expired leadership tokens.
+Both backends write SQLite backups. See the [restore procedure](fleet-runbooks.md#1-controller-replacement-and-backup-restore).
+
 Cached Docker images embed `runr.recipe_sha256` and rebuild automatically when a Dockerfile changes.
 Multiple repositories poll concurrently per cycle, and shutdowns run in bounded parallel batches so one slow host does not stall the fleet.
 
