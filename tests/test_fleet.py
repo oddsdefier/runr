@@ -834,10 +834,10 @@ if 'python3 -IB' in cmd:
                 real_upsert = store.upsert_lease
                 calls = [0]
 
-                def flaky_upsert(lease, _calls=calls, _real=real_upsert):
+                def flaky_upsert(lease, _calls=calls, _real=real_upsert, **options):
                     _calls[0] += 1
                     if _calls[0] == 1:
-                        return _real(lease)
+                        return _real(lease, **options)
                     raise OSError("disk full on runner_id save")
 
                 store.upsert_lease = flaky_upsert

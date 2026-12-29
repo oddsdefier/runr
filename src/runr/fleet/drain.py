@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import math
 import os
 import secrets
@@ -29,6 +28,7 @@ from runr.fleet.models import (
     WorkerState,
     redact,
 )
+from runr.fleet.protocols import WorkerProvider
 from runr.fleet.provider import classify_github_error, retry_transient
 
 
@@ -113,11 +113,14 @@ class _Drain:
             planned=[],
         )
         self.warned: set[str] = set()
+        self.reserved: set[str] = set()
         self.uncertain: set[tuple[str, int]] = set()
         self.queue_failures: dict[str, int] = defaultdict(int)
         self.pool_retry_at: dict[str, float] = {}
 
     def event(self, event: str, **fields: Any) -> None:
+        if self.report.get("dry_run"):
+            return
         self.store.emit_event(
             event,
             run_id=self.report["run_id"],
@@ -133,15 +136,7 @@ class _Drain:
                 self.event("drain_error", level="error", detail=text)
 
     def _upsert_lease_fenced(self, lease: dict[str, Any]) -> None:
-        if self.fence_token:
-            try:
-                params = inspect.signature(self.store.upsert_lease).parameters
-                if "require_fence_token" in params:
-                    self.store.upsert_lease(lease, require_fence_token=self.fence_token)
-                    return
-            except (TypeError, ValueError):
-                pass
-        self.store.upsert_lease(lease)
+        self.store.upsert_lease(lease, require_fence_token=self.fence_token)
 
     def _record_balance_snapshots(self, *, skip_throttled: bool = False) -> None:
         seen: set[str] = set()
@@ -168,6 +163,10 @@ class _Drain:
             bal = getattr(snap, "balance_usd", None)
             if isinstance(bal, (int, float)) and not isinstance(bal, bool):
                 self.store.record_balance_snapshot(member.provider, float(bal), now=now)
+
+    def _leader_time(self) -> float | None:
+        # Shared controllers must all use the database clock.
+        return None if self.c.fleet.storage.backend == "postgres" else self.clock()
 
     def stopping(self) -> bool:
         return (
@@ -261,6 +260,7 @@ class _Drain:
                 not cfg.enabled
                 or not m.matches_pool(pool)
                 or m.name in self.active
+                or m.name in self.reserved
                 or m.name in self.blocked
             ):
                 continue
@@ -284,6 +284,17 @@ class _Drain:
             key=lambda m: (m.name not in self.hosts, m.priority, m.hourly_usd, m.name),
             default=None,
         )
+
+    def _refresh_reservations(self) -> None:
+        # Another controller may have reconciled a lease since our previous poll.
+        self.reserved = {name for name, _ in self.store.orphaned_started_vms()}
+        self.uncertain.clear()
+        for record in self.store.load()["leases"].values():
+            if record["member"] in self.active:
+                continue
+            self.reserved.add(record["member"])
+            if "job_id" in record:
+                self.uncertain.add((record["repo"], record["job_id"]))
 
     def schedule(
         self,
@@ -331,7 +342,7 @@ class _Drain:
                 slot.future = executor.submit(self.execute, slot)
             depth -= 1
 
-    def prepare(self, slot: _Slot, provider: Any) -> None:
+    def prepare(self, slot: _Slot, provider: WorkerProvider) -> None:
         host = slot.host
         m = host.member
         started = self.clock()
@@ -615,14 +626,10 @@ class _Drain:
                 )
             outcome = JobOutcome(JobStatus.FAILED, detail=redact(str(err)))
         status = outcome.status
-        job_conclusion: str | None = None
-        if slot.runner is not None and self.c._get_job is not None:
-            try:
-                job_info = self.c._get_job(slot.pool["repo"], slot.demand)
-                if isinstance(job_info, dict) and job_info.get("conclusion"):
-                    job_conclusion = str(job_info["conclusion"])
-            except Exception:
-                job_conclusion = None
+        job_info = self.c.reconciler.runner_job(
+            slot.pool["repo"], slot.demand, slot.runner
+        )
+        job_conclusion = (job_info or {}).get("conclusion")
         if slot.runner is not None or slot.lease_written:
             lease_id = slot.container.removeprefix("runr-")
             if status == JobStatus.COMPLETED:
@@ -637,7 +644,6 @@ class _Drain:
                     now=self.clock(),
                 )
                 try:
-                    self.uncertain.add((slot.pool["repo"], slot.demand))
                     saved_lease = self.store.load()["leases"].get(lease_id)
                     if (
                         saved_lease
@@ -690,8 +696,14 @@ class _Drain:
     def close(self, name: str) -> None:
         with self._report_lock:
             host = self.hosts.pop(name, None)
-        if host is None:
+        if host is None or self.leadership_lost:
             return
+        if self.c.fleet.storage.backend == "postgres":
+            owner = self.store.current_leader()
+            if owner is None or owner.fence_token != self.fence_token:
+                self.leadership_lost = True
+                self.shutdown.set()
+                return
         m = host.member
         provider = self.c._provider(m)
         should_stop = m.idle_stop_policy == IdleStopPolicy.ALWAYS or (
@@ -873,6 +885,26 @@ class _Drain:
                     self.pool_retry_at.pop(key, None)
         return queues
 
+    def _renew(self, ttl: float) -> None:
+        self.store.renew_leader(
+            "fleet-drain",
+            leader_id=self.leader_id,
+            fence_token=self.fence_token,
+            ttl_seconds=ttl,
+            now=self._leader_time(),
+        )
+
+    def _keep_leader(self, done: threading.Event, ttl: float) -> None:
+        # A provider or GitHub call can outlast the entire lease.
+        while not done.wait(ttl / 3):
+            try:
+                self._renew(ttl)
+            except Exception as err:
+                self.leadership_lost = True
+                self.shutdown.set()
+                self.error(f"Leader renewal failed: {err}")
+                return
+
     def run(
         self, pools: list[dict[str, Any]], watch: bool, dry_run: bool
     ) -> dict[str, Any]:
@@ -884,8 +916,8 @@ class _Drain:
             dry_run=dry_run,
         )
         leader_ttl = float(self.c.fleet.storage.leader_ttl_seconds)
+        self.c.refresh_github_auth()
         if not dry_run:
-            self.c.refresh_github_auth()
             self.leader_id = (
                 f"{socket.gethostname()}:{os.getpid()}:{self.report['run_id']}"
             )
@@ -893,19 +925,41 @@ class _Drain:
                 "fleet-drain",
                 leader_id=self.leader_id,
                 ttl_seconds=leader_ttl,
-                now=self.clock(),
+                now=self._leader_time(),
             )
             self.fence_token = lease.fence_token
+        done = threading.Event()
+        keeper = None
+        try:
+            if not dry_run and self.c.fleet.storage.backend == "postgres":
+                keeper = threading.Thread(
+                    target=self._keep_leader, args=(done, leader_ttl)
+                )
+                keeper.start()
+            return self._poll(pools, watch, dry_run, leader_ttl)
+        finally:
+            done.set()
+            if keeper is not None:
+                keeper.join()
+            if self.fence_token:
+                try:
+                    self.store.release_leader(
+                        "fleet-drain",
+                        leader_id=self.leader_id,
+                        fence_token=self.fence_token,
+                    )
+                except StaleLeaderError:
+                    pass
+
+    def _poll(
+        self, pools: list[dict[str, Any]], watch: bool, dry_run: bool, leader_ttl: float
+    ) -> dict[str, Any]:
+        if not dry_run:
             self.store.record_heartbeat(self.report["run_id"], now=self.clock())
             self._record_balance_snapshots()
             recovery = self.c.reconcile(apply=True, run_id=self.report["run_id"])
             for err in recovery["errors"]:
                 self.error(err)
-        for record in self.store.load()["leases"].values():
-            self.blocked.add(record["member"])
-            if "job_id" in record:
-                self.uncertain.add((record["repo"], record["job_id"]))
-        self.blocked.update(name for name, _ in self.store.orphaned_started_vms())
         eligible = []
         for p in pools:
             try:
@@ -922,13 +976,7 @@ class _Drain:
                     self.c.refresh_github_auth()
                     if not dry_run:
                         try:
-                            self.store.renew_leader(
-                                "fleet-drain",
-                                leader_id=self.leader_id,
-                                fence_token=self.fence_token,
-                                ttl_seconds=leader_ttl,
-                                now=self.clock(),
-                            )
+                            self._renew(leader_ttl)
                         except StaleLeaderError as err:
                             self.error(str(err))
                             self.leadership_lost = True
@@ -952,6 +1000,7 @@ class _Drain:
                     if self.report["dispatched"] < self.limit:
                         self._rotate_expiring_hosts()
                         queues = self.read_queues(eligible, watch)
+                        self._refresh_reservations()
                         if first:
                             self.report["queued_initial"] = queues
                             first = False
@@ -1050,15 +1099,6 @@ class _Drain:
                 if self.hosts:
                     self.close_hosts(list(self.hosts))
                 self._record_balance_snapshots(skip_throttled=True)
-                if self.fence_token:
-                    try:
-                        self.store.release_leader(
-                            "fleet-drain",
-                            leader_id=self.leader_id,
-                            fence_token=self.fence_token,
-                        )
-                    except StaleLeaderError:
-                        pass
         self.report["reason"] = reason
         self.event(
             "drain_finished",

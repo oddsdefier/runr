@@ -429,6 +429,7 @@ class FleetSchedulerScaleTests(unittest.TestCase):
             list_runners_fn=lambda repo: [],
             get_job_fn=lambda repo, job_id: {
                 "id": job_id,
+                "runner_id": 1000 + job_id,
                 "status": "completed",
                 "conclusion": "failure",
             },

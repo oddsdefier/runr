@@ -90,3 +90,7 @@ class Executor(Protocol):
     def cancel_job(
         self, member: MemberSpec, access: AccessHandle, container_name: str
     ) -> bool: ...
+
+
+class ManagedWorker(WorkerProvider, Executor, Protocol):
+    """An orchestrated provider owns both the host and its job executor."""

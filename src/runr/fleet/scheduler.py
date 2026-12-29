@@ -11,7 +11,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 from runr import config as pool_config
 from runr import github
@@ -28,6 +28,7 @@ from runr.fleet.models import (
     RateLimitError,
     redact,
 )
+from runr.fleet.protocols import ManagedWorker, QueueSource
 from runr.fleet.provider import Provider
 from runr.fleet.providers import build_providers
 from runr.fleet.reconciler import FleetReconciler
@@ -60,7 +61,6 @@ class FleetCoordinator:
         self._delete_runner = delete_runner_fn
         self._dispatch = dispatch_fn
         self._authorize = authorize_fn
-        self._get_job = get_job_fn
         self._sleep = sleep
         self._clock = clock
         self._entry_point = entry_point or os.environ.get("RUNR_ENTRY_POINT") or "cli"
@@ -72,10 +72,10 @@ class FleetCoordinator:
         self.reconciler = FleetReconciler(
             self.fleet,
             self.store,
-            self.providers,
-            list_runners_fn=self._list_runners,
+            self._provider,
+            list_runners_fn=self._authenticated_runners,
             delete_runner_fn=self._delete_runner,
-            get_job_fn=self._get_job,
+            get_job_fn=get_job_fn,
             sleep=self._sleep,
             clock=self._clock,
             entry_point=self._entry_point,
@@ -85,13 +85,18 @@ class FleetCoordinator:
         if self._github_auth is not None:
             self._github_auth.apply_env()
 
-    def _provider(self, member: MemberSpec) -> Any:
+    def _authenticated_runners(self, repo: str) -> list[dict[str, Any]]:
+        # Refresh on demand so a GitHub outage cannot prevent emergency shutdown.
+        self.refresh_github_auth()
+        return self._list_runners(repo)
+
+    def _provider(self, member: MemberSpec) -> ManagedWorker:
         prov = self.providers.get(member.provider)
         if prov is None:
             raise PermanentError(
                 f"No provider adapter registered for {member.provider!r}"
             )
-        return prov
+        return cast(ManagedWorker, prov)
 
     def _authorize_pool(self, pool: dict[str, Any]) -> None:
         if pool.get("trusted_writers"):
@@ -168,7 +173,7 @@ class FleetCoordinator:
     ) -> dict[str, Any]:
         if not apply:
             return self._setup(member_names, pools, apply=False)
-        with self.store.flock("fleet-drain"):
+        with self.store.flock("fleet-setup"):
             if (
                 self.store.is_paused()[0]
                 or self.store.load()["leases"]
@@ -319,8 +324,8 @@ class FleetCoordinator:
         native_views: list[dict[str, Any]] = []
 
         for member in self._select_members():
-            prov = self._provider(member)
             if member.mode == MemberMode.ORCHESTRATED:
+                prov = self._provider(member)
                 if member.provider not in quotas:
                     try:
                         quotas[member.provider] = asdict(prov.quota(member))
@@ -372,7 +377,8 @@ class FleetCoordinator:
                 orchestrated_views.append(view)
             else:
                 try:
-                    report = prov.inspect_native(member, list(member.repos))
+                    source = cast(QueueSource, self.providers[member.provider])
+                    report = source.inspect_native(member, list(member.repos))
                     native_views.append(
                         {
                             "name": member.name,
@@ -489,7 +495,7 @@ class FleetCoordinator:
             paused, reason = self.store.is_paused()
             if paused:
                 raise PermanentError(
-                    f"Fleet is paused ({reason}). Run 'runr fleet unpause' to resume."
+                    f"Fleet is paused ({reason}). Run 'runr fleet unpause --apply' to resume."
                 )
             session = _Drain(
                 self,

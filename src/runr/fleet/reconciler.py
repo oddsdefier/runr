@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any
 
@@ -20,7 +21,8 @@ from runr.fleet.models import (
     WorkerState,
     redact,
 )
-from runr.fleet.provider import Provider, retry_transient
+from runr.fleet.protocols import ManagedWorker
+from runr.fleet.provider import retry_transient
 from runr.fleet.state import FleetStore
 
 MAX_PARALLEL_SHUTDOWNS = 8
@@ -33,7 +35,7 @@ class FleetReconciler:
         self,
         fleet: FleetConfig,
         store: FleetStore,
-        providers: dict[str, Provider],
+        provider_for: Callable[[MemberSpec], ManagedWorker],
         *,
         list_runners_fn: Callable[[str], list[dict[str, Any]]] = github.list_runners,
         delete_runner_fn: Callable[[str, int], bool] = github.delete_runner,
@@ -44,21 +46,13 @@ class FleetReconciler:
     ) -> None:
         self.fleet = fleet
         self.store = store
-        self.providers = providers
+        self._provider = provider_for
         self._list_runners = list_runners_fn
         self._delete_runner = delete_runner_fn
         self._get_job = get_job_fn
         self._sleep = sleep
         self._clock = clock
         self._entry_point = entry_point
-
-    def _provider(self, member: MemberSpec) -> Any:
-        prov = self.providers.get(member.provider)
-        if prov is None:
-            raise PermanentError(
-                f"No provider adapter registered for {member.provider!r}"
-            )
-        return prov
 
     def _verify_lease_identity(self, member: MemberSpec, lease: dict[str, Any]) -> None:
         if lease["provider"] != member.provider or lease.get("target") != member.target:
@@ -79,6 +73,16 @@ class FleetReconciler:
                 "Worker identity changed. Restore the original fleet entry before cleanup."
             )
 
+    def _runner_leased(self, repo: str, runner: dict[str, Any]) -> bool:
+        return any(
+            lease["repo"].lower() == repo.lower()
+            and (
+                lease.get("runner_id") == runner["id"]
+                or lease.get("runner_name") == runner["name"]
+            )
+            for lease in self.store.load()["leases"].values()
+        )
+
     def _find_lease_runner(self, lease: dict[str, Any]) -> dict[str, Any] | None:
         repo = lease["repo"]
         rid = lease.get("runner_id")
@@ -92,13 +96,23 @@ class FleetReconciler:
             return next((r for r in runners if r["name"] == rname), None)
         return None
 
-    def _correlate_job(self, lease: dict[str, Any]) -> dict[str, Any] | None:
-        if self._get_job is None or not lease.get("job_id"):
+    def runner_job(
+        self, repo: str, job_id: int | None, runner_id: int | None
+    ) -> dict[str, Any] | None:
+        # A queued job signals demand. GitHub may assign it to another runner.
+        if self._get_job is None or job_id is None or runner_id is None:
             return None
         try:
-            return self._get_job(lease["repo"], int(lease["job_id"]))
+            job = self._get_job(repo, int(job_id))
         except Exception:
             return None
+        if (
+            isinstance(job, dict)
+            and job.get("runner_id") == runner_id
+            and job.get("id", job_id) == job_id
+        ):
+            return job
+        return None
 
     def _cancel_lease_container(
         self,
@@ -159,14 +173,18 @@ class FleetReconciler:
         run_id: str | None = None,
         check_inventory: bool = False,
     ) -> dict[str, Any]:
-        if apply and run_id is None:
-            with self.store.flock("fleet-reconcile"):
-                return self.reconcile(
-                    pools,
-                    apply=True,
-                    run_id=secrets.token_hex(6),
-                    check_inventory=check_inventory,
-                )
+        with self.store.flock("fleet-reconcile") if apply else nullcontext():
+            return self._reconcile(
+                pools, apply, run_id or secrets.token_hex(6), check_inventory
+            )
+
+    def _reconcile(
+        self,
+        pools: list[dict[str, Any]],
+        apply: bool,
+        run_id: str,
+        check_inventory: bool,
+    ) -> dict[str, Any]:
         report: dict[str, Any] = dict(
             mode="applied" if apply else "preview",
             reconciled_leases=[],
@@ -187,7 +205,7 @@ class FleetReconciler:
                 if runner and runner["busy"]:
                     report["skipped_busy"].append(lease)
                     continue
-                job_info = self._correlate_job(lease)
+                job_info = self.runner_job(repo, lease.get("job_id"), rid)
                 if apply:
                     self.store.set_worker_state(
                         lease["member"],
@@ -200,7 +218,7 @@ class FleetReconciler:
                     self.release(lease)
                     self.store.emit_event(
                         "lease_reconciled",
-                        run_id=run_id or "",
+                        run_id=run_id,
                         entry_point=self._entry_point,
                         member=lease["member"],
                         provider=lease.get("provider"),
@@ -216,9 +234,12 @@ class FleetReconciler:
             except Exception as err:
                 report["errors"].append(redact(f"Lease {lease['lease_id']}: {err}"))
 
-        live = list(self.store.load()["leases"].values())
         for name, info in self.store.orphaned_started_vms():
-            if any(record["member"] == name for record in live):
+            current = self.store.load()
+            owner = current["members"].get(name, {}).get("started_by_fleet")
+            if owner != info.get("started_by_fleet") or any(
+                record["member"] == name for record in current["leases"].values()
+            ):
                 continue
             try:
                 member = self.fleet.member_by_name(name)
@@ -254,11 +275,8 @@ class FleetReconciler:
                 report["errors"].append(redact(f"stop({name}): {err}"))
 
         if check_inventory:
-            leased_members = {record["member"] for record in live}
-            leased_containers = {
-                record.get("container_name")
-                for record in live
-                if record.get("container_name")
+            leased_members = {
+                record["member"] for record in self.store.load()["leases"].values()
             }
             for member in self.fleet.members:
                 if (
@@ -276,7 +294,11 @@ class FleetReconciler:
                     access = prov.refresh_access(member)
                     health = prov.health(member, access=access)
                     for cname in health.active_containers:
-                        if cname in leased_containers:
+                        # Registration intent precedes both Docker and GitHub discovery.
+                        if any(
+                            lease.get("container_name") == cname
+                            for lease in self.store.load()["leases"].values()
+                        ):
                             continue
                         item = {"member": member.name, "container_name": cname}
                         report["stray_containers"].append(item)
@@ -288,7 +310,7 @@ class FleetReconciler:
                             self.store.emit_event(
                                 "stray_container_removed",
                                 level="warn",
-                                run_id=run_id or "",
+                                run_id=run_id,
                                 entry_point=self._entry_point,
                                 member=member.name,
                                 provider=member.provider,
@@ -302,17 +324,7 @@ class FleetReconciler:
                 for runner in github.stale_runners(
                     self._list_runners(repo), prefixes=("runr-",)
                 ):
-                    if any(
-                        record["repo"] == repo
-                        and (
-                            record.get("runner_id") == runner["id"]
-                            or (
-                                record.get("runner_name")
-                                and record["runner_name"] == runner["name"]
-                            )
-                        )
-                        for record in live
-                    ):
+                    if self._runner_leased(repo, runner):
                         continue
                     item = dict(repo=repo, runner_id=runner["id"], name=runner["name"])
                     report["offline_runners"].append(item)
@@ -493,7 +505,6 @@ class FleetReconciler:
                     cleanup_results.extend(c_items)
                     errors.extend(m_errs)
 
-        remaining_leases = list(self.store.load().get("leases", {}).values())
         busy_runners: list[dict[str, Any]] = []
         for repo in sorted({p["repo"] for p in pools}):
             try:
@@ -504,17 +515,7 @@ class FleetReconciler:
                             {"repo": repo, "id": r["id"], "name": r["name"]}
                         )
                 for r in github.stale_runners(runners, prefixes=("runr-",)):
-                    if any(
-                        record["repo"] == repo
-                        and (
-                            record.get("runner_id") == r["id"]
-                            or (
-                                record.get("runner_name")
-                                and record["runner_name"] == r["name"]
-                            )
-                        )
-                        for record in remaining_leases
-                    ):
+                    if self._runner_leased(repo, r):
                         continue
                     if self._delete_runner(repo, r["id"]):
                         cleanup_results.append(

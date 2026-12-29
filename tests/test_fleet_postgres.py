@@ -1,5 +1,6 @@
 """Run two controllers against a private, socket-only PostgreSQL cluster."""
 
+import json
 import os
 import shutil
 import sqlite3
@@ -10,11 +11,15 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from runr.config import load_pool
+from runr.fleet.config import load_fleet
 from runr.fleet.ha import PostgresFleetStore
 from runr.fleet.models import StaleLeaderError
+from runr.fleet.scheduler import FleetCoordinator
 from runr.fleet.state import FleetStore
 
 
@@ -192,3 +197,45 @@ class CompetingControllers(unittest.TestCase):
         with self.a.flock("fleet-drain"), self.b.flock("fleet-reconcile"):
             with self.assertRaises(PermanentError), self.a.flock("fleet-reconcile"):
                 pass
+
+    def test_slow_queue_read_keeps_leadership(self):
+        path = self.root / "fleet.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(
+                            name="vm",
+                            provider="ssh",
+                            target="build",
+                            pools=["alex/widget"],
+                        )
+                    ],
+                )
+            )
+        )
+        fleet = load_fleet(path)
+        fleet = replace(
+            fleet,
+            storage=replace(fleet.storage, backend="postgres", leader_ttl_seconds=1),
+        )
+        observed = []
+
+        def queue(pool):
+            time.sleep(1.1)
+            observed.append(self.b.current_leader())
+            return []
+
+        coord = FleetCoordinator(
+            fleet,
+            self.a,
+            providers={"ssh": Mock()},
+            queue_fn=queue,
+            authorize_fn=Mock(),
+        )
+        report = coord.drain([load_pool(self.root / "pools.json", "alex/widget")])
+        self.assertFalse(report["errors"], report)
+        self.assertTrue(observed)
+        self.assertIsNotNone(observed[0])
+        self.assertIsNone(self.b.current_leader())
