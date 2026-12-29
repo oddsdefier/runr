@@ -9,11 +9,13 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -756,6 +758,36 @@ def prepare_image(profile, run=subprocess.run):
     return image
 
 
+def _container_running(cname, run):
+    try:
+        res = run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", cname],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = getattr(res, "stdout", None)
+    rc = getattr(res, "returncode", 1)
+    return rc == 0 and isinstance(out, str) and out.strip().lower() == "true"
+
+
+def _force_remove_container(cname, run):
+    try:
+        run(
+            ["docker", "rm", "-f", cname],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def join(ticket, caps, mode, run=subprocess.run):
     manual = ticket.startswith("{")
     data = json.loads(ticket) if manual else decode(ticket)
@@ -864,23 +896,50 @@ def join(ticket, caps, mode, run=subprocess.run):
             run_kwargs = {"input": registration() + "\n", "text": True, "check": True}
             if timeout_seconds is not None:
                 run_kwargs["timeout"] = timeout_seconds
+            old_hup = None
+            if cname is not None and hasattr(signal, "SIGHUP"):
+                try:
+                    old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                except ValueError:
+                    old_hup = None
+            started_at = time.monotonic()
             try:
                 run(cmd, **run_kwargs)
             except subprocess.TimeoutExpired:
                 if cname is not None:
-                    try:
-                        run(
-                            ["docker", "rm", "-f", cname],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                            timeout=20,
+                    _force_remove_container(cname, run)
+                raise
+            except (OSError, subprocess.CalledProcessError):
+                if cname is not None and _container_running(cname, run):
+                    wait_kwargs = {
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                        "check": False,
+                    }
+                    if timeout_seconds is not None:
+                        wait_kwargs["timeout"] = max(
+                            1, int(timeout_seconds - (time.monotonic() - started_at))
                         )
+                    try:
+                        run(["docker", "wait", cname], **wait_kwargs)
+                    except subprocess.TimeoutExpired:
+                        _force_remove_container(cname, run)
+                        raise
                     except (OSError, subprocess.SubprocessError):
                         pass
                 raise
+            finally:
+                if old_hup is not None and hasattr(signal, "SIGHUP"):
+                    try:
+                        signal.signal(signal.SIGHUP, old_hup)
+                    except ValueError:
+                        pass
         finally:
-            if job_dir is not None and subdirs is not None:
+            if (
+                job_dir is not None
+                and subdirs is not None
+                and (cname is None or not _container_running(cname, run))
+            ):
                 _cleanup_job_dir(job_dir, subdirs, image, extra_groups, run)
     elif mode == "native":
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:

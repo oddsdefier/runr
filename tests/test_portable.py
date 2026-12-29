@@ -557,6 +557,51 @@ class Portable(unittest.TestCase):
             )
             self.assertEqual(list(base.iterdir()), [])
 
+    def test_docker_join_waits_for_live_container_before_cleaning_work_dir_on_cli_drop(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "scratch"
+            base.mkdir()
+            state = {"running": True, "waited": False, "dir_alive_during_wait": False}
+
+            def fake_run(args, **opts):
+                if args[:3] == ["docker", "run", "--rm"]:
+                    # Simulate SSH drop killing the docker CLI while container keeps running.
+                    raise subprocess.CalledProcessError(141, args)
+                if args[:2] == ["docker", "inspect"]:
+                    out = "true\n" if state["running"] else "false\n"
+                    return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+                if args[:2] == ["docker", "wait"]:
+                    state["waited"] = True
+                    state["dir_alive_during_wait"] = any(base.iterdir())
+                    state["running"] = False
+                    return subprocess.CompletedProcess(args, 0, stdout="0\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            caps = {
+                "cpu": 3,
+                "ram_gib": 8,
+                "disk_gib": 10,
+                "gpu": False,
+                "arch": "x86_64",
+                "docker": True,
+            }
+            handoff = json.dumps(
+                {
+                    "pool": self.pool,
+                    "jit": "FAKE_JIT",
+                    "container_name": "runr-abcdef012345",
+                    "timeout_seconds": 120,
+                    "work_dir": str(base),
+                }
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                worker.join(handoff, caps, "docker", fake_run)
+            self.assertTrue(state["waited"])
+            self.assertTrue(state["dir_alive_during_wait"])
+            self.assertEqual(list(base.iterdir()), [])
+
     def test_arm64_pool_uses_arm64_label_and_accepts_aarch64(self):
         pool = dict(self.pool, arch="arm64")
         self.assertEqual(
